@@ -1,16 +1,39 @@
 name: Release
 
+# 触发方式:
+#   1. push 到 main          -> 自动在最新 tag 基础上递增版本号并发布
+#        提交信息含 [major] / [minor] 时分别递增主/次版本,默认递增补丁版本
+#        提交信息含 [skip release] 时跳过发布
+#   2. 手动 workflow_dispatch -> 选择 patch/minor/major,或直接指定版本号
+#   3. 手动 push v* tag       -> 按该 tag 发布(兼容原有流程)
 on:
   push:
-    tags:
-      - 'v*'  # Push events matching v1.0, v20.15.10, etc.
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: '版本递增类型'
+        type: choice
+        options: [ patch, minor, major ]
+        default: patch
+      version:
+        description: '指定版本号(可选,如 v2.3.0,填写后忽略递增类型)'
+        type: string
+        required: false
+
+# 同一时间只运行一个发布,避免并发计算出相同版本号
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
-  goreleaser:
+  release:
+    if: ${{ !(github.event_name == 'push' && github.ref_type == 'branch' && contains(github.event.head_commit.message, '[skip release]')) }}
     runs-on: ubuntu-latest
     permissions:
-      contents: write  # create GitHub release
-      packages: write  # push image to ghcr.io
+      contents: write  # 推送 tag、创建 GitHub Release
+      packages: write  # 推送镜像到 ghcr.io
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -21,6 +44,65 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+
+      - name: Test
+        run: go test ./...
+
+      - name: Determine version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_BUMP: ${{ inputs.bump }}
+          INPUT_VERSION: ${{ inputs.version }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+
+          if [ "$REF_TYPE" = "tag" ]; then
+            echo "tag=$REF_NAME" >> "$GITHUB_OUTPUT"
+            echo "created=false" >> "$GITHUB_OUTPUT"
+            echo "使用已推送的 tag: $REF_NAME"
+            exit 0
+          fi
+
+          if [ -n "${INPUT_VERSION:-}" ]; then
+            NEW="$INPUT_VERSION"
+            [[ "$NEW" == v* ]] || NEW="v$NEW"
+          else
+            LATEST=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1)
+            LATEST=${LATEST:-v0.0.0}
+            IFS=. read -r MAJOR MINOR PATCH <<< "${LATEST#v}"
+            PATCH=${PATCH%%[^0-9]*}
+
+            BUMP="${INPUT_BUMP:-patch}"
+            if [ "$EVENT_NAME" = "push" ]; then
+              if   grep -qi '\[major\]' <<< "$COMMIT_MSG"; then BUMP=major
+              elif grep -qi '\[minor\]' <<< "$COMMIT_MSG"; then BUMP=minor
+              else BUMP=patch; fi
+            fi
+
+            case "$BUMP" in
+              major) MAJOR=$((MAJOR+1)); MINOR=0; PATCH=0 ;;
+              minor) MINOR=$((MINOR+1)); PATCH=0 ;;
+              *)     PATCH=$((PATCH+1)) ;;
+            esac
+            NEW="v${MAJOR}.${MINOR}.${PATCH}"
+            echo "上一个版本: $LATEST, 递增类型: $BUMP"
+          fi
+
+          if git rev-parse -q --verify "refs/tags/$NEW" >/dev/null; then
+            echo "::error::tag $NEW 已存在"
+            exit 1
+          fi
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$NEW" -m "Release $NEW"
+          echo "tag=$NEW" >> "$GITHUB_OUTPUT"
+          echo "created=true" >> "$GITHUB_OUTPUT"
+          echo "新版本: $NEW"
 
       - name: Checkout nrllink-web
         uses: actions/checkout@v4
@@ -47,6 +129,11 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # 构建前先推送 tag;GITHUB_TOKEN 推送的 tag 不会再次触发本 workflow,不会重复发布
+      - name: Push tag
+        if: steps.version.outputs.created == 'true'
+        run: git push origin "${{ steps.version.outputs.tag }}"
+
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v6
         with:
@@ -54,3 +141,9 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GORELEASER_CURRENT_TAG: ${{ steps.version.outputs.tag }}
+
+      # 发布失败时删除本次自动创建的 tag,便于重试
+      - name: Cleanup tag on failure
+        if: failure() && steps.version.outputs.created == 'true'
+        run: git push origin ":refs/tags/${{ steps.version.outputs.tag }}" || true
