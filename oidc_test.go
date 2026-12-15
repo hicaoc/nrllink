@@ -116,3 +116,63 @@ func TestGenerateAndValidateOIDCVirtualToken(t *testing.T) {
 		t.Fatalf("virtual user lost radio ids: %+v", u)
 	}
 }
+
+func TestHttpOIDCConfigExposesTokenLoginAndIssuer(t *testing.T) {
+	oldConf := conf.OIDC
+	t.Cleanup(func() { conf.OIDC = oldConf })
+
+	query := func() map[string]any {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/user/oidc/config", nil)
+		(&jsonapi{}).httpOIDCConfig(rec, req)
+		var resp struct {
+			Code int            `json:"code"`
+			Data map[string]any `json:"data"`
+		}
+		if err := jsonextra.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal response: %v (%s)", err, rec.Body.String())
+		}
+		if resp.Code != 20000 {
+			t.Fatalf("code = %d, want 20000", resp.Code)
+		}
+		return resp.Data
+	}
+
+	// Both OIDC and token_login enabled
+	conf.OIDC.Enabled = true
+	conf.OIDC.TokenLogin = true
+	conf.OIDC.Issuer = "https://www.hamptt.com/"
+	conf.OIDC.ClientID = "nrl"
+	conf.OIDC.ClientSecret = "secret"
+	conf.OIDC.RedirectURL = "https://nrl.example/user/oidc/callback"
+	conf.OIDC.ButtonName = "HAM ID"
+	data := query()
+	if data["enabled"] != true || data["token_login"] != true || data["issuer"] != "https://www.hamptt.com" || data["button_name"] != "HAM ID" {
+		t.Fatalf("unexpected enabled config: %+v", data)
+	}
+
+	// Token login requires client_secret; missing secret disables token_login while OIDC can remain enabled
+	conf.OIDC.ClientSecret = ""
+	data = query()
+	if data["enabled"] != true || data["token_login"] != false || data["issuer"] != "https://www.hamptt.com" {
+		t.Fatalf("missing client_secret should disable token_login: %+v", data)
+	}
+
+	// Token-only mode (no redirect_url) keeps enabled=false, token_login=true, and exposes issuer
+	conf.OIDC.ClientSecret = "secret"
+	conf.OIDC.RedirectURL = ""
+	data = query()
+	if data["enabled"] != false || data["token_login"] != true || data["issuer"] != "https://www.hamptt.com" {
+		t.Fatalf("token-only config mismatch: %+v", data)
+	}
+
+	// Disabled completely: neither enabled nor token_login, issuer omitted
+	conf.OIDC.Enabled = false
+	data = query()
+	if data["enabled"] != false || data["token_login"] != false {
+		t.Fatalf("disabled config mismatch: %+v", data)
+	}
+	if _, hasIssuer := data["issuer"]; hasIssuer {
+		t.Fatalf("disabled config should not expose issuer: %+v", data)
+	}
+}

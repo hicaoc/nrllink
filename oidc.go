@@ -401,7 +401,7 @@ func matchOrCreateOIDCUser(info *oidcUserInfo) (*userinfo, error) {
 	return user, nil
 }
 
-// httpOIDCConfig 公开接口，前端查询 OIDC 登录是否启用及按钮文案
+// httpOIDCConfig 公开接口，前端查询 OIDC 登录及长期 Token 登录能力配置
 func (j *jsonapi) httpOIDCConfig(w http.ResponseWriter, req *http.Request) {
 
 	sethttphead(w)
@@ -411,10 +411,19 @@ func (j *jsonapi) httpOIDCConfig(w http.ResponseWriter, req *http.Request) {
 		buttonName = "HAM统一认证平台登录"
 	}
 
+	oidcOn := oidcEnabled()
+	tokenOn := longTokenEnabled()
+	issuer := ""
+	if oidcOn || tokenOn {
+		issuer = strings.TrimSuffix(oidcConfValue(conf.OIDC.Issuer), "/")
+	}
+
 	writeJSONResponse(w, &Response{20000, "ok", &struct {
 		Enabled    bool   `json:"enabled"`
 		ButtonName string `json:"button_name"`
-	}{oidcEnabled(), buttonName}})
+		TokenLogin bool   `json:"token_login"`
+		Issuer     string `json:"issuer,omitempty"`
+	}{oidcOn, buttonName, tokenOn, issuer}})
 }
 
 // httpOIDCLogin 发起 OIDC 登录：生成 state/nonce/PKCE，302 到 Provider 授权端点
