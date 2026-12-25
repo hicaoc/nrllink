@@ -2,12 +2,13 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
-	"math/rand"
+	"math/big"
 	"net/http"
 	"strconv"
 	"strings"
@@ -308,12 +309,15 @@ func (j *jsonapi) httpWXMsg(w http.ResponseWriter, req *http.Request) {
 
 var BindCodeMap sync.Map
 
-var randNum = rand.New(rand.NewSource(time.Now().UnixNano()))
-
 func addBindCode(openid string) string {
-
-	// Generate a random 6-digit number
-	code := strconv.Itoa(randNum.Intn(90000000) + 10000000)
+	// 使用 crypto/rand 生成高熵 8 位绑定码，避免 math/rand 并发竞争与时间种子可预测问题
+	n, err := rand.Int(rand.Reader, big.NewInt(90000000))
+	var code string
+	if err != nil {
+		code = strconv.FormatInt(10000000+time.Now().UnixNano()%90000000, 10)
+	} else {
+		code = strconv.FormatInt(n.Int64()+10000000, 10)
+	}
 
 	BindCodeMap.Store(code, openid)
 

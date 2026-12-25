@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net/http"
 	"sync"
+	"time"
 
 	openai "github.com/sashabaranov/go-openai"
 )
@@ -13,9 +15,15 @@ var openaiconfig openai.ClientConfig
 var openaiclient *openai.Client
 
 func chat(msglist []openai.ChatCompletionMessage) (string, error) {
+	if openaiclient == nil {
+		return "", fmt.Errorf("openai client not initialized")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 
 	resp, err := openaiclient.CreateChatCompletion(
-		context.Background(),
+		ctx,
 		openai.ChatCompletionRequest{
 			Model:    openai.GPT3Dot5Turbo,
 			Messages: msglist,
@@ -26,23 +34,28 @@ func chat(msglist []openai.ChatCompletionMessage) (string, error) {
 		fmt.Printf("ChatCompletion error: %v\n", err)
 		return "", err
 	}
+	if len(resp.Choices) == 0 {
+		return "", fmt.Errorf("empty openai response")
+	}
 
-	//fmt.Println(resp.Choices[0].Message.Content)
 	return resp.Choices[0].Message.Content, nil
 }
 
 func chatgptInit() {
+	httpClient := &http.Client{Timeout: 30 * time.Second}
 	if conf.OpenAI.Engine == "" {
 		openaiconfig = openai.DefaultConfig(conf.OpenAI.APIKEY)
 
 		if conf.OpenAI.BaseURL != "" {
 			openaiconfig.BaseURL = conf.OpenAI.BaseURL
 		}
+		openaiconfig.HTTPClient = httpClient
 
 		openaiclient = openai.NewClientWithConfig(openaiconfig)
 	} else {
 
 		openaiconfig = openai.DefaultAzureConfig(conf.OpenAI.APIKEY, conf.OpenAI.BaseURL)
+		openaiconfig.HTTPClient = httpClient
 		openaiconfig.AzureModelMapperFunc = func(model string) string {
 			azureModelMapping := map[string]string{
 				"gpt-3.5-turbo": conf.OpenAI.Engine,

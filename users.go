@@ -110,6 +110,12 @@ func (j *jsonapi) httpUserList(w http.ResponseWriter, req *http.Request) {
 	//stb.CurrentArea = strconv.Itoa(u.CurrentArea)
 	//员工漫游修改位常驻
 
+	// 非 master 禁止通过 phone/namephone 按手机号过滤，防止利用 LIKE 预言机逐位还原脱敏手机号
+	if !checkrole(u, []string{"master"}) {
+		stb.Phone = ""
+		stb.hidePhoneFilter = true
+	}
+
 	emplist, total := selectuser(queryToWhere("", *stb))
 
 	//emplist = selectuser()
@@ -301,6 +307,8 @@ func (j *jsonapi) httpUpdateUser(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	stb.Roles = normalizeRoles(stb.Roles)
+
 	// master 可重置管理账号密码，但不能通过同一请求修改管理账号的其他资料。
 	if !checkrole(u, []string{"admin"}) {
 		if checkrole(target, []string{"admin", "master"}) {
@@ -330,6 +338,24 @@ func (j *jsonapi) httpUpdateUser(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	// 非 master 禁止修改 master 账号任何资料或密码
+	if checkrole(target, []string{"master"}) && !callerIsMaster {
+		w.Write([]byte(`{"code":20000,"data":{"message":"无权修改 master 账号"}}`))
+		return
+	}
+
+	// 非内置 admin/master 禁止修改其他 admin 账号（包括密码、角色、状态、呼号）或冒用内置 ADMIN 呼号
+	if !callerIsMaster && !isBuiltinAdmin(u) {
+		if target.ID != u.ID && checkrole(target, []string{"admin"}) {
+			w.Write([]byte(`{"code":20000,"data":{"message":"只有内置 admin 或 master 账号可以修改其他管理员账号"}}`))
+			return
+		}
+		if strings.EqualFold(strings.TrimSpace(stb.CallSign), "admin") && !strings.EqualFold(strings.TrimSpace(target.CallSign), "admin") {
+			w.Write([]byte(`{"code":20000,"data":{"message":"禁止将呼号修改为内置 ADMIN"}}`))
+			return
+		}
+	}
+
 	stb.MDCID = strings.ToUpper(strings.TrimSpace(stb.MDCID))
 	if stb.MDCID != "" && !isValidMDCID(stb.MDCID) {
 		w.Write([]byte(`{"code":20000,"data":{"message":"MDC ID 必须是 4 位十六进制字符串"}}`))
@@ -344,19 +370,16 @@ func (j *jsonapi) httpUpdateUser(w http.ResponseWriter, req *http.Request) {
 
 	// 普通管理员之间不允许互改密码，内置 admin 和 master 可以修改其他管理员的密码。
 	if stb.Password != "" && stb.ID != u.ID && !callerIsMaster {
-		if checkrole(target, []string{"admin"}) && !isBuiltinAdmin(u) {
+		if checkrole(target, []string{"admin", "master"}) && !isBuiltinAdmin(u) {
 			w.Write([]byte(`{"code":20000,"data":{"message":"只有内置 admin 或 master 账号可以修改其他管理员的密码"}}`))
 			return
 		}
 	}
 
-	// if checkrole(stb, []string{"admin"}) {
-	// 	w.Write([]byte("{"code":20000,"data":{"message":"内置账号，无法修改"}}"))
-	// 	return
-	// }
-
-	//stb.Area = u.Area
-	updateUser(stb)
+	if err := updateUser(stb); err != nil {
+		w.Write([]byte(`{"code":20000,"data":{"message":"员工信息更新失败"}}`))
+		return
+	}
 
 	addOperatorLog(stb.String(), "修改用户信息成功", u)
 	w.Write([]byte(`{"code":20000,"data":{"message":"员工信息更新成功"}}`))
@@ -572,8 +595,13 @@ func (j *jsonapi) httpAddUser(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	stb.Roles = normalizeRoles(stb.Roles)
 	if checkrole(stb, []string{"master"}) {
 		w.Write([]byte(`{"code":20000,"data":{"isok":1,"message":"master 角色只能通过数据库初始化修改"}}`))
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(stb.CallSign), "admin") && !isBuiltinAdmin(u) {
+		w.Write([]byte(`{"code":20000,"data":{"isok":1,"message":"禁止创建内置 ADMIN 呼号"}}`))
 		return
 	}
 
@@ -624,15 +652,19 @@ func (j *jsonapi) httpDeleteUser(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// 内置账号保护以数据库记录为准，防止通过篡改请求体 roles 字段绕过
-	if target, err := getuserByID(stb.ID); err == nil && checkrole(target, []string{"admin"}) {
+	// 内置账号及 master 账号保护以数据库记录为准，防止通过篡改请求体 roles 字段绕过
+	target, err := getuserByID(stb.ID)
+	if err != nil {
+		w.Write([]byte(`{"code":20000,"data":{"isok":1,"message":"员工删除失败"}}`))
+		return
+	}
+	if checkrole(target, []string{"admin", "master"}) {
 		w.Write([]byte(`{"code":20000,"data":{"isok":1,"message":"内置账号无法删除"}}`))
 		return
-
 	}
 
-	deleteUser(stb)
-	addOperatorLog(stb.String(), "用户删除成功", u)
+	deleteUser(target)
+	addOperatorLog(target.String(), "用户删除成功", u)
 
 	w.Write([]byte(`{"code":20000,"data":{"isok":0,"message":"员工删除成功成功"}}`))
 
@@ -651,18 +683,14 @@ func (j *jsonapi) httpGetRoles(w http.ResponseWriter, req *http.Request) {
 
 	}
 
-	query := " where name_key != 'admin' "
-
-	if checkrole(u, []string{"admin"}) {
-		query = ""
-	}
+	includeAdmin := checkrole(u, []string{"admin"})
 
 	type responseinfo struct {
 		Code int     `json:"code"`
 		Data []*role `json:"data"`
 	}
 
-	r := responseinfo{Code: 20000, Data: getRoles(query)}
+	r := responseinfo{Code: 20000, Data: getRoles(includeAdmin)}
 	rescode, _ := jsonextra.Marshal(r)
 	w.Write(rescode)
 
@@ -810,7 +838,7 @@ func (j *jsonapi) httpUserLogin(w http.ResponseWriter, req *http.Request) {
 	//fmt.Println("adminlogin username and password:", stb.Username, stb.Password)
 	if err != nil {
 		log.Println("login data decode:", req.Header.Get("X-Forwarded-For")+","+req.RemoteAddr, err)
-		addOperatorLog("登录数据解码错误 "+req.Header.Get("X-Forwarded-For")+","+req.RemoteAddr, "登录错误", &userinfo{})
+		addOperatorLog("登录数据解码错误 "+req.Header.Get("X-Forwarded-For")+","+req.RemoteAddr, "登录错误", &userinfo{ID: -1})
 		w.Write([]byte("login data error "))
 		return
 	}
@@ -841,7 +869,11 @@ func (j *jsonapi) httpUserLogin(w http.ResponseWriter, req *http.Request) {
 		rescode, _ := jsonextra.Marshal(res)
 		w.Write(rescode)
 
-		addOperatorLog(stb.Username+" "+req.Header.Get("X-Forwarded-For")+","+req.RemoteAddr, "登录成功", &userinfo{})
+		loginOp := &userinfo{ID: -1}
+		if matched, merr := getuser(stb.Username); merr == nil {
+			loginOp = matched
+		}
+		addOperatorLog(stb.Username+" "+req.Header.Get("X-Forwarded-For")+","+req.RemoteAddr, "登录成功", loginOp)
 
 		log.Println(req.Header.Get("X-Forwarded-For") + "," + req.RemoteAddr + " User login ok :username:" + stb.Username)
 		return
@@ -853,7 +885,7 @@ func (j *jsonapi) httpUserLogin(w http.ResponseWriter, req *http.Request) {
 	res := &tokenrescode{Code: 60204, Message: "用户名或者密码错误"}
 	rescode, _ := jsonextra.Marshal(res)
 	w.Write(rescode)
-	addOperatorLog("用户名或者密码错误 "+stb.Username+" "+req.Header.Get("X-Forwarded-For")+","+req.RemoteAddr, "登录失败", &userinfo{})
+	addOperatorLog("用户名或者密码错误 "+stb.Username+" "+req.Header.Get("X-Forwarded-For")+","+req.RemoteAddr, "登录失败", &userinfo{ID: -1})
 
 	log.Println(req.Header.Get("X-Forwarded-For") + "," + req.RemoteAddr + " User login err :username:" + stb.Username)
 
@@ -990,14 +1022,29 @@ func checktokenSilent(req *http.Request) *userinfo {
 }
 
 // userFromTokenClaims 先查本地账号；查不到且是 OIDC 临时会话时返回内存用户。
-// 本地账号存在时永远优先，后续创建/绑定同名本地账号不需要刷新前端逻辑。
+// 对于 OIDC 临时会话或 HAM ID 长期 token：优先按已绑定 oidc_sub 匹配；
+// 若按呼号命中未绑定的本地管理账号（admin/master），严格拒绝登录，防止绕过 OIDC 管理账号手工绑定策略。
 func userFromTokenClaims(token *Claims) (*userinfo, error) {
-	emp, err := getuser(token.Username)
-	if err == nil {
-		return emp, nil
+	if token.OIDCVirtual {
+		sub := strings.TrimSpace(token.OIDCSub)
+		if sub != "" {
+			if emp, err := getuserByOIDCSub(sub); err == nil {
+				return emp, nil
+			}
+		}
+		emp, err := getuserByCallsign(token.Username)
+		if err == nil {
+			if checkrole(emp, []string{"admin", "master"}) {
+				log.Println("virtual/long token rejected for unbound privileged account:", emp.CallSign)
+				return nil, errOIDCPrivilegedAccount
+			}
+			return emp, nil
+		}
+		if (oidcEnabled() || longTokenEnabled()) && conf.OIDC.VirtualLogin {
+			return virtualOIDCUserFromClaims(token), nil
+		}
+		return nil, err
 	}
-	if token.OIDCVirtual && ((oidcEnabled() || longTokenEnabled()) && conf.OIDC.VirtualLogin) {
-		return virtualOIDCUserFromClaims(token), nil
-	}
-	return nil, err
+
+	return getuser(token.Username)
 }

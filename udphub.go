@@ -2,17 +2,21 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"log"
 	"net"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 )
+
+const maxDevicePCMBufSamples = 3200 // 400ms @ 8kHz，防止会议室单设备高频发包耗尽内存
 
 //dev model:
 /*
@@ -121,8 +125,15 @@ func (d *udpRoomDispatcher) dispatch(task udpPacketTask) {
 
 func (d *udpRoomDispatcher) runWorker(ch <-chan udpPacketTask) {
 	for task := range ch {
-		handleKnownDevicePacket(task.nrl, (*task.bufPtr)[:task.length], task.dev, task.conn)
-		putUDPPacketBuf(task.bufPtr)
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("udp worker panic recovered: %v\n%s", r, debug.Stack())
+				}
+				putUDPPacketBuf(task.bufPtr)
+			}()
+			handleKnownDevicePacket(task.nrl, (*task.bufPtr)[:task.length], task.dev, task.conn)
+		}()
 	}
 }
 
@@ -185,7 +196,15 @@ func (r *newDeviceRegistrar) enqueue(task newDeviceTask) bool {
 
 func (r *newDeviceRegistrar) run() {
 	for task := range r.queue {
-		r.processTask(task)
+		func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					log.Printf("newDeviceRegistrar panic recovered: %v\n%s", rec, debug.Stack())
+					putUDPPacketBuf(task.bufPtr)
+				}
+			}()
+			r.processTask(task)
+		}()
 	}
 }
 
@@ -213,7 +232,7 @@ func (r *newDeviceRegistrar) processTask(task newDeviceTask) {
 		ChanName: make([]string, 16),
 	}
 
-	if nrl.DevModel == 255 {
+	if nrl.DevModel == 255 || nrl.SSID == 255 {
 		dd.GroupID = 999
 	}
 
@@ -643,7 +662,17 @@ func (p *currentConnPool) rebuildListLocked() {
 	p.devListAtomic.Store(&list)
 }
 
+func closeGlobalUDPConn() {
+	if globelconn != nil {
+		_ = globelconn.Close()
+	}
+}
+
 func udpServer() {
+	udpServerWithReady(nil)
+}
+
+func udpServerWithReady(ready chan struct{}) {
 
 	port, err := strconv.Atoi(conf.System.Port)
 	if err != nil {
@@ -670,8 +699,12 @@ func udpServer() {
 	if err := conn.SetWriteBuffer(udpSocketBufferSize); err != nil {
 		log.Printf("udp set write buffer (%d) failed: %v", udpSocketBufferSize, err)
 	}
+	enableUDPPktInfo(conn)
 
 	globelconn = conn
+	if ready != nil {
+		close(ready)
+	}
 
 	//启动服务器互联
 	for _, v := range queryServers() {
@@ -683,23 +716,32 @@ func udpServer() {
 	log.Println("data parse server started on udp :", conf.System.Port)
 
 	dispatcher := newUDPRoomDispatcher(0)
+	defer dispatcher.close()
 	registrar := newNewDeviceRegistrar(dispatcher)
+	defer close(registrar.queue)
 
 	for {
-		udpProcess(conn, dispatcher, registrar)
+		if closed := udpProcess(conn, dispatcher, registrar); closed {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 
-func udpProcess(conn *net.UDPConn, dispatcher *udpRoomDispatcher, registrar *newDeviceRegistrar) {
+func udpProcess(conn *net.UDPConn, dispatcher *udpRoomDispatcher, registrar *newDeviceRegistrar) bool {
 
+	oob := make([]byte, udpPktInfoOOBSize)
 	for {
 		bufPtr := getUDPPacketBuf()
 		data := *bufPtr
-		n, remoteaddr, err := conn.ReadFromUDP(data)
+		n, remoteaddr, localIP, err := readUDPPacket(conn, data, oob)
 		if err != nil {
 			putUDPPacketBuf(bufPtr)
-			fmt.Println("failed read udp msg, error: ", err)
-			break
+			if errors.Is(err, net.ErrClosed) {
+				return true
+			}
+			log.Println("failed read udp msg, error:", err)
+			return false
 		}
 
 		nrl, err := newNRL21packet(remoteaddr, data[:n])
@@ -708,6 +750,7 @@ func udpProcess(conn *net.UDPConn, dispatcher *udpRoomDispatcher, registrar *new
 			putUDPPacketBuf(bufPtr)
 			continue
 		}
+		nrl.LocalIP = localIP
 
 		addPacketNumberStat(1)
 
@@ -734,13 +777,24 @@ func udpProcess(conn *net.UDPConn, dispatcher *udpRoomDispatcher, registrar *new
 }
 
 func handleKnownDevicePacket(nrl *NRL21packet, packet []byte, dev *deviceInfo, conn *net.UDPConn) {
-	if nrl.Type == 2 && refreshDeviceAccountExpired(dev, nrl.timeStamp) {
-		removeExpiredDeviceFromPool(dev, groupForDevice(dev))
+	if nrl.Type == 2 {
+		if refreshDeviceAccountExpired(dev, nrl.timeStamp) {
+			removeExpiredDeviceFromPool(dev, groupForDevice(dev))
+			dev.expireMu.Lock()
+			lastCheck := dev.LastExpireCheck
+			dev.expireMu.Unlock()
+			log.Printf("billing: expired account heartbeat ignored: %v-%v expire check at %v", dev.CallSign, dev.SSID, lastCheck.Format("2006-01-02 15:04:05"))
+			return
+		}
+	} else if billingEnabled() {
+		// 非心跳包同样检查缓存的到期状态，防止到期账号停发心跳仅发语音/控制包绕过计费拦截
 		dev.expireMu.Lock()
-		lastCheck := dev.LastExpireCheck
+		expired := dev.AccountExpired
 		dev.expireMu.Unlock()
-		log.Printf("billing: expired account heartbeat ignored: %v-%v expire check at %v", dev.CallSign, dev.SSID, lastCheck.Format("2006-01-02 15:04:05"))
-		return
+		if expired {
+			removeExpiredDeviceFromPool(dev, groupForDevice(dev))
+			return
+		}
 	}
 
 	pktBytes := 42 + 48 + len(nrl.DATA)
@@ -788,24 +842,31 @@ func groupForDevice(dev *deviceInfo) *group {
 }
 
 func recordVoiceActivity(nrl *NRL21packet, dev *deviceInfo, gp *group, voiceDurationMS int) {
+	if voiceDurationMS <= 0 || dev == nil {
+		return
+	}
+	var (
+		shouldLog bool
+		callStart bool
+		logEntry  callLogEntry
+	)
+
+	// 合并为单次持锁读写，减少热路径锁竞争
 	dev.stateMu.Lock()
 	td := nrl.timeStamp.Sub(dev.LastVoiceEndTime).Milliseconds()
-	shouldLog := false
-	callStart := false
 	if td > 200 {
 		if !dev.Loged && !dev.LastVoiceEndTime.IsZero() {
 			shouldLog = true
+			logEntry = callLogEntry{
+				EndTime:    dev.LastVoiceEndTime,
+				CallSign:   dev.CallSign,
+				SSID:       dev.SSID,
+				DeviceID:   dev.ID,
+				GroupID:    dev.GroupID,
+				DurationMS: dev.LastVoiceDuration,
+			}
 		}
 		callStart = true
-	}
-	dev.stateMu.Unlock()
-
-	if shouldLog {
-		enqueueCallLog(dev)
-	}
-
-	dev.stateMu.Lock()
-	if callStart {
 		dev.LastVoiceBeginTime = nrl.timeStamp
 	}
 	dev.Loged = false
@@ -814,6 +875,10 @@ func recordVoiceActivity(nrl *NRL21packet, dev *deviceInfo, gp *group, voiceDura
 	dev.LastCtlEndTime = nrl.timeStamp
 	dev.VoiceTime += voiceDurationMS
 	dev.stateMu.Unlock()
+
+	if shouldLog {
+		enqueueCallLogEntry(logEntry)
+	}
 
 	if callStart {
 		if nrl.DevModel == 200 || (nrl.DevModel == 255 && nrl.SSID == 255) {
@@ -846,12 +911,10 @@ func NRL21parser(nrl *NRL21packet, packet []byte, dev *deviceInfo, conn *net.UDP
 	switch nrl.Type {
 
 	case 0:
-		//控制指令，用户远程控制设备
-		fmt.Println("recived control commond ", nrl)
+		//控制指令，用户远程控制设备（不再对任意远程包无节制 fmt.Println）
 	case 1, 8:
 		//1 语音消息，需要转发给群组内其它设备,
 		//设备状态为禁发
-
 		if (dev.getStatus() & 1) == 1 {
 			return
 		}
@@ -860,21 +923,20 @@ func NRL21parser(nrl *NRL21packet, packet []byte, dev *deviceInfo, conn *net.UDP
 		if nrl.Type == 8 {
 			voiceDurationMS = 20
 		}
-		recordVoiceActivity(nrl, dev, gp, voiceDurationMS)
 
-		//来自其他服务器255的包
+		// 来自其他服务器 255 的包（先获取话权再记录通话活动，防止抢话失败篡改房间状态与话单）
 		if nrl.DevModel == 255 || nrl.SSID == 255 {
 			dev.setOnline(true)
-			forwardServerVoice(nrl, dev, packet, conn, gp)
+			forwardServerVoiceWithMetrics(nrl, dev, packet, conn, gp, voiceDurationMS)
 			return
 		}
 
 		if nrl.DevModel == 200 || nrl.SSID == 200 {
-			forwardServerVoice(nrl, dev, packet, conn, gp)
+			forwardServerVoiceWithMetrics(nrl, dev, packet, conn, gp, voiceDurationMS)
 			return
 		}
 
-		forwardVoice(nrl, dev, packet, conn, gp)
+		forwardVoiceWithMetrics(nrl, dev, packet, conn, gp, voiceDurationMS)
 
 	case 2:
 
@@ -889,7 +951,7 @@ func NRL21parser(nrl *NRL21packet, packet []byte, dev *deviceInfo, conn *net.UDP
 
 		}
 
-		dev.setUDPAddrWithStr(nrl.UDPAddr, nrl.UDPAddrStr)
+		dev.setUDPEndpoint(nrl.UDPAddr, nrl.UDPAddrStr, nrl.LocalIP)
 
 		//心跳包，用于保存设备在线存活状态， 目前设备1s一次发送
 		dev.stateMu.Lock()
@@ -902,21 +964,23 @@ func NRL21parser(nrl *NRL21packet, packet []byte, dev *deviceInfo, conn *net.UDP
 			enqueueCallLog(dev)
 		}
 
-		//判断设备是否已经在组内，有可能设备网络重新连接过，udp端口号变化过，需要重新加入组内
-		if gp.connPool.ensureDevice(nrl.UDPAddrStr, dev) && nrl.SSID == 200 {
-			setServerDevice(nrl.CallSign, dev)
+		// 判断设备是否仍归属当前房间（防止切组后旧分片心跳把设备重新加回旧 connPool 形成幽灵成员）
+		if dev.getGroupID() == gp.ID {
+			if gp.connPool.ensureDevice(nrl.UDPAddrStr, dev) && nrl.SSID == 200 {
+				setServerDevice(nrl.CallSign, dev)
+			}
 		}
 
-		//如果是服务器自己发出的和其他服务器连接的心跳包，则更新在线状态，不能继续转发
+		// 如果是服务器自己发出的和其他服务器连接的心跳包，则更新在线状态，不能继续转发
 		// dev.udpSocket 这个值只有发出心跳包的设备用到
-		if dev.udpSocket == nil {
+		if !dev.hasUDPSocket() {
 
 			if dev.getDeviceParm() == nil && dev.getDevModel() < 100 {
 				//发送查询设备参数
-				conn.WriteToUDP(encodeNRL21(dev.CallSign, dev.SSID, 3, 0, 0, []byte{0x01}), nrl.UDPAddr)
+				writeUDPPacket(conn, encodeNRL21(dev.CallSign, dev.SSID, 3, 0, 0, []byte{0x01}), nrl.UDPAddr, nrl.LocalIP)
 
 			} else {
-				conn.WriteToUDP(packet, nrl.UDPAddr)
+				writeUDPPacket(conn, packet, nrl.UDPAddr, nrl.LocalIP)
 			}
 
 		}
@@ -1022,17 +1086,22 @@ func NRL21parser(nrl *NRL21packet, packet []byte, dev *deviceInfo, conn *net.UDP
 
 			if err != nil {
 				log.Println("change group err:", err)
-				conn.WriteToUDP(appendPacketSuffix(packet, strconv.Itoa(groupid)+",error"), nrl.UDPAddr)
+				writeUDPPacket(conn, appendPacketSuffix(packet, strconv.Itoa(groupid)+",error"), nrl.UDPAddr, nrl.LocalIP)
 			} else {
 				enqueueUpdateDeviceGroupID(dev.ID, dev.getGroupID())
-				conn.WriteToUDP(appendPacketSuffix(packet, str), nrl.UDPAddr)
+				writeUDPPacket(conn, appendPacketSuffix(packet, str), nrl.UDPAddr, nrl.LocalIP)
 			}
 
 		case 2: //获取组列表
+			// 仅向已在线且源地址匹配的设备返回完整群组列表，防止伪造源 IP 利用 Type 7-2 实施 UDP 反射放大攻击
+			curAddr, curAddrStr := dev.getUDPAddr()
+			if curAddr == nil || curAddrStr != nrl.UDPAddrStr {
+				return
+			}
 
 			resp := getGroupListForDevice(packet)
 
-			conn.WriteToUDP(resp, nrl.UDPAddr)
+			writeUDPPacket(conn, resp, nrl.UDPAddr, nrl.LocalIP)
 			log.Printf("dev %v:%v-%v download grouplist. size: %v\n", dev.CallSign, dev.SSID, remoteIP, len(resp))
 
 		}
@@ -1042,8 +1111,7 @@ func NRL21parser(nrl *NRL21packet, packet []byte, dev *deviceInfo, conn *net.UDP
 			return
 		}
 
-		recordVoiceActivity(nrl, dev, gp, 20)
-		forwardServerVoice(nrl, dev, packet, conn, gp)
+		forwardServerVoiceWithMetrics(nrl, dev, packet, conn, gp, 20)
 
 	case 11: //AT  01 读取，02写入多条 0x0d,0x0a分割，03读取所有，
 
@@ -1055,9 +1123,7 @@ func NRL21parser(nrl *NRL21packet, packet []byte, dev *deviceInfo, conn *net.UDP
 		forwardCOM(nrl, dev, packet, conn, gp)
 
 	default:
-		fmt.Println("unknow data:", nrl.Type, nrl)
-		//conn.WriteToUDP(packet, n.Addr)
-
+		// 忽略未知包类型，避免未限流日志刷屏
 	}
 
 }
@@ -1090,7 +1156,11 @@ func FullNetOutput(nrl *NRL21packet, dev *deviceInfo, packet []byte, conn *net.U
 		return
 	}
 
-	newpacket := NRL21replace200and255dev(conf.APRS.CallSign, 255, nrl.Type, 255, nrl.CallSign, nrl.SSID, nrl.UDPAddr.IP.To4(), dev.getDMRID(), packet)
+	var origIP net.IP
+	if nrl.UDPAddr != nil {
+		origIP = nrl.UDPAddr.IP.To4()
+	}
+	newpacket := NRL21replace200and255dev(conf.APRS.CallSign, 255, nrl.Type, 255, nrl.CallSign, nrl.SSID, origIP, dev.getDMRID(), packet)
 
 	for _, v := range getPlatformList() {
 
@@ -1123,13 +1193,13 @@ func forwardCOM(nrl *NRL21packet, dev *deviceInfo, packet []byte, conn *net.UDPC
 		if vv == dev {
 			continue
 		}
-		addr, addrStr := vv.getUDPAddr()
+		addr, addrStr, localIP, oob := vv.getUDPEndpoint()
 		//报文转发给其它设备，不包含自己
 		if addr != nil && nrl.UDPAddrStr != addrStr {
 			if vv.getDevModel() == 200 {
 				continue
 			}
-			outConn.WriteToUDP(packet, addr)
+			writeUDPPacketWithOOB(outConn, packet, addr, localIP, oob)
 		}
 	}
 
@@ -1159,29 +1229,48 @@ func sendVoiceToRoomDevices(
 		if (vvStatus & 2) == 2 {
 			continue
 		}
-		addr, addrStr := vv.getUDPAddr()
+		addr, addrStr, localIP, oob := vv.getUDPEndpoint()
 		if addr == nil || nrl.UDPAddrStr == addrStr {
 			continue
 		}
 
 		vvModel := vv.getDevModel()
-		if vvModel == 200 && (!check200Transparent || (vvStatus&4) != 4) {
-			//普通设备发给200设备，需要将原始呼号和SSID放到协议头
-			newpacket := NRL21replace200and255dev(vv.CallSign, vv.SSID, nrl.Type, 200, nrl.CallSign, nrl.SSID, nrl.UDPAddr.IP.To4(), senderDMRID, packet)
-			outConn.WriteToUDP(newpacket, addr)
+		if vvModel == 200 {
+			// 999 全网通房间不向 200 设备转发，避免跨网回环
+			if gp.ID == 999 {
+				continue
+			}
+			if !check200Transparent || (vvStatus&4) != 4 {
+				//普通设备发给200设备，需要将原始呼号和SSID放到协议头
+				var origIP net.IP
+				if nrl.UDPAddr != nil {
+					origIP = nrl.UDPAddr.IP.To4()
+				}
+				newpacket := NRL21replace200and255dev(vv.CallSign, vv.SSID, nrl.Type, 200, nrl.CallSign, nrl.SSID, origIP, senderDMRID, packet)
+				writeUDPPacketWithOOB(outConn, newpacket, addr, localIP, oob)
+			} else {
+				outPacket, err := packetForRecipient(vv)
+				if err == nil {
+					writeUDPPacketWithOOB(outConn, outPacket, addr, localIP, oob)
+				}
+			}
 		} else if skip255 && (vvModel == 255 || vv.SSID == 255) {
 			continue
 		} else {
 			//普通设备发给普通设备，老型号按需转为 G.711
 			outPacket, err := packetForRecipient(vv)
 			if err == nil {
-				outConn.WriteToUDP(outPacket, addr)
+				writeUDPPacketWithOOB(outConn, outPacket, addr, localIP, oob)
 			}
 		}
 	}
 }
 
 func forwardVoice(nrl *NRL21packet, dev *deviceInfo, packet []byte, conn *net.UDPConn, gp *group) {
+	forwardVoiceWithMetrics(nrl, dev, packet, conn, gp, 0)
+}
+
+func forwardVoiceWithMetrics(nrl *NRL21packet, dev *deviceInfo, packet []byte, conn *net.UDPConn, gp *group, voiceDurationMS int) {
 	packetForRecipient := voicePacketSelectorForSender(dev, nrl, packet)
 	getPCM := func() ([]int16, error) {
 		return ensureVoicePCM(dev, nrl)
@@ -1191,6 +1280,7 @@ func forwardVoice(nrl *NRL21packet, dev *deviceInfo, packet []byte, conn *net.UD
 	// 鹦鹉房间内每台设备只录制并回放自己的语音。录音器保存在设备上，
 	// 因此多台设备同时在线时，各自的录音和回放互不影响，也不会转发给其他设备。
 	if voiceEchoRoomEnabled(gp) {
+		recordVoiceActivity(nrl, dev, gp, voiceDurationMS)
 		outPacket, err := packetForRecipient(dev)
 		if err == nil {
 			queueDeviceVoiceEcho(gp, dev, nrl, outPacket)
@@ -1200,9 +1290,10 @@ func forwardVoice(nrl *NRL21packet, dev *deviceInfo, packet []byte, conn *net.UD
 		return
 	}
 
+	gType := gp.getType()
 	numbs := gp.connPool.count()
 	// 中继互联和全网通房间始终沿用原有单工转发逻辑。
-	if gp.Type == 1 || gp.Type == 4 || gp.ID == 999 {
+	if gType == 1 || gType == 4 || gp.ID == 999 {
 		numbs = 3
 	}
 
@@ -1211,17 +1302,20 @@ func forwardVoice(nrl *NRL21packet, dev *deviceInfo, packet []byte, conn *net.UD
 	case 0:
 		return
 	case 1: //只有一个设备时不转发；录音回放仅由鹦鹉房间提供
+		recordVoiceActivity(nrl, dev, gp, voiceDurationMS)
 		gp.connPool.setVoiceState(voiceOwnerID(nrl, dev), nrl.timeStamp, devPriority)
 		callWSHub.publishVoicePacket(gp, dev.CallSign, dev.SSID, nrl.timeStamp, getPCM)
 
 	case 2: //如果有2个设备，缺省为全双工通信，报文转发给对方
+		recordVoiceActivity(nrl, dev, gp, voiceDurationMS)
 		callWSHub.publishVoicePacket(gp, dev.CallSign, dev.SSID, nrl.timeStamp, getPCM)
 		sendVoiceToRoomDevices(nrl, dev, packet, conn, gp, packetForRecipient, true, false)
 
 	default: //3个或3个以上设备，只允许一个设备发送语音，其它接收
 
 		//房间类型为会议室的时候，需要将语音进行混音，语音先放入缓存，等待其他设备的语音包
-		if gp.Type == 7 && (nrl.Type == 1 || nrl.Type == 8) {
+		if gType == 7 && (nrl.Type == 1 || nrl.Type == 8) {
+			recordVoiceActivity(nrl, dev, gp, voiceDurationMS)
 
 			// Both codecs enter the mixer as 20 ms / 8 kHz PCM frames.
 			// A failed Opus packet contributes no audio to this conference tick.
@@ -1229,19 +1323,24 @@ func forwardVoice(nrl *NRL21packet, dev *deviceInfo, packet []byte, conn *net.UD
 			if err == nil && len(pcm) > 0 {
 				dev.pcmMu.Lock()
 				dev.pcmBuf = append(dev.pcmBuf, pcm...)
+				if len(dev.pcmBuf) > maxDevicePCMBufSamples {
+					// 限制单设备混音缓冲上限，避免高频发包导致 OOM
+					drop := len(dev.pcmBuf) - maxDevicePCMBufSamples
+					n := copy(dev.pcmBuf, dev.pcmBuf[drop:])
+					dev.pcmBuf = dev.pcmBuf[:n]
+				}
 				dev.pcmMu.Unlock()
 			}
 			return
 		}
 
+		// 抢话判定前置：未获得话权时直接丢弃，不污染房间活跃发言人、通话时长和话单
 		if !gp.connPool.acquireVoice(voiceOwnerID(nrl, dev), nrl.timeStamp, devPriority) {
-			dev.stateMu.Lock()
-			dev.LastVoiceEndTime = nrl.timeStamp
-			dev.stateMu.Unlock()
 			return
 		}
+		recordVoiceActivity(nrl, dev, gp, voiceDurationMS)
 		callWSHub.publishVoicePacket(gp, dev.CallSign, dev.SSID, nrl.timeStamp, getPCM)
-		sendVoiceToRoomDevices(nrl, dev, packet, conn, gp, packetForRecipient, false, true)
+		sendVoiceToRoomDevices(nrl, dev, packet, conn, gp, packetForRecipient, true, true)
 
 		if gp.ID == 999 {
 			FullNetOutput(nrl, dev, packet, conn)
@@ -1253,6 +1352,10 @@ func forwardVoice(nrl *NRL21packet, dev *deviceInfo, packet []byte, conn *net.UD
 }
 
 func forwardServerVoice(nrl *NRL21packet, dev *deviceInfo, packet []byte, conn *net.UDPConn, gp *group) {
+	forwardServerVoiceWithMetrics(nrl, dev, packet, conn, gp, 0)
+}
+
+func forwardServerVoiceWithMetrics(nrl *NRL21packet, dev *deviceInfo, packet []byte, conn *net.UDPConn, gp *group, voiceDurationMS int) {
 
 	if nrl.OriginalCallsign != "" {
 		Originalcallsignssid := getCallsignSSID(nrl.OriginalCallsign, nrl.OriginalSSID)
@@ -1266,14 +1369,11 @@ func forwardServerVoice(nrl *NRL21packet, dev *deviceInfo, packet []byte, conn *
 		}
 	}
 
+	// 抢话判定前置：未获得话权时不记录通话活动、不覆盖活跃说话人
 	if !gp.connPool.acquireVoice(voiceOwnerID(nrl, dev), nrl.timeStamp, dev.getPriority()) {
-		if k, ok := gp.connPool.getDevice(nrl.UDPAddrStr); ok {
-			k.stateMu.Lock()
-			k.LastVoiceEndTime = nrl.timeStamp
-			k.stateMu.Unlock()
-		}
 		return
 	}
+	recordVoiceActivity(nrl, dev, gp, voiceDurationMS)
 
 	newpacket := packet
 	if nrl.OriginalCallsign != "" {
@@ -1299,7 +1399,7 @@ func forwardServerVoice(nrl *NRL21packet, dev *deviceInfo, packet []byte, conn *
 		if vv == dev || (vv.getStatus()&2) == 2 {
 			continue
 		}
-		addr, addrStr := vv.getUDPAddr()
+		addr, addrStr, localIP, oob := vv.getUDPEndpoint()
 		if addr == nil || nrl.UDPAddrStr == addrStr {
 			continue
 		}
@@ -1320,14 +1420,14 @@ func forwardServerVoice(nrl *NRL21packet, dev *deviceInfo, packet []byte, conn *
 				vv.CallSign, vv.SSID, nrl.Type, 200,
 				nrl.OriginalCallsign, nrl.OriginalSSID, nrl.OriginalIP, nrl.DMRID, packet,
 			)
-			outConn.WriteToUDP(new200packet, addr)
+			writeUDPPacketWithOOB(outConn, new200packet, addr, localIP, oob)
 			continue
 		}
 
 		// 转发给普通设备，需要将原始信息替换协议头信息（老型号按需转为 G.711）
 		outPacket, err := packetForRecipient(vv)
 		if err == nil {
-			outConn.WriteToUDP(outPacket, addr)
+			writeUDPPacketWithOOB(outConn, outPacket, addr, localIP, oob)
 		}
 	}
 
@@ -1359,7 +1459,7 @@ func forwardMsg(nrl *NRL21packet, packet []byte, dev *deviceInfo, conn *net.UDPC
 			if vv == dev {
 				continue
 			}
-			addr, addrStr := vv.getUDPAddr()
+			addr, addrStr, localIP, oob := vv.getUDPEndpoint()
 			if addr == nil || clientAddrStr == addrStr {
 				continue
 			}
@@ -1372,10 +1472,10 @@ func forwardMsg(nrl *NRL21packet, packet []byte, dev *deviceInfo, conn *net.UDPC
 			//200设备转发给其他200设备，需要替换包头的呼号为新200设备的呼号
 			if vvModel == 200 {
 				new200packet := NRL21replace200and255dev(vv.CallSign, vv.SSID, nrl.Type, 200, nrl.OriginalCallsign, nrl.OriginalSSID, nrl.OriginalIP, nrl.DMRID, packet)
-				outConn.WriteToUDP(new200packet, addr)
+				writeUDPPacketWithOOB(outConn, new200packet, addr, localIP, oob)
 				// 200和255不允许相互转发
 			} else {
-				outConn.WriteToUDP(newpacket, addr)
+				writeUDPPacketWithOOB(outConn, newpacket, addr, localIP, oob)
 			}
 		}
 
@@ -1389,7 +1489,7 @@ func forwardMsg(nrl *NRL21packet, packet []byte, dev *deviceInfo, conn *net.UDPC
 			if vv == dev {
 				continue
 			}
-			addr, addrStr := vv.getUDPAddr()
+			addr, addrStr, localIP, oob := vv.getUDPEndpoint()
 			if addr == nil || clientAddrStr == addrStr {
 				continue
 			}
@@ -1398,7 +1498,7 @@ func forwardMsg(nrl *NRL21packet, packet []byte, dev *deviceInfo, conn *net.UDPC
 			if vvModel == 9 || vvModel == 255 || vv.SSID == 255 || vvModel == 200 {
 				continue
 			}
-			outConn.WriteToUDP(newpacket, addr)
+			writeUDPPacketWithOOB(outConn, newpacket, addr, localIP, oob)
 		}
 
 		return
@@ -1409,7 +1509,7 @@ func forwardMsg(nrl *NRL21packet, packet []byte, dev *deviceInfo, conn *net.UDPC
 		if vv == dev {
 			continue
 		}
-		addr, addrStr := vv.getUDPAddr()
+		addr, addrStr, localIP, oob := vv.getUDPEndpoint()
 		if addr == nil || clientAddrStr == addrStr {
 			continue
 		}
@@ -1423,8 +1523,12 @@ func forwardMsg(nrl *NRL21packet, packet []byte, dev *deviceInfo, conn *net.UDPC
 				continue
 			}
 
-			newpacket := NRL21replace200and255dev(vv.CallSign, vv.SSID, nrl.Type, 200, nrl.CallSign, nrl.SSID, nrl.UDPAddr.IP.To4(), vv.getDMRID(), packet)
-			outConn.WriteToUDP(newpacket, addr)
+			var origIP net.IP
+			if nrl.UDPAddr != nil {
+				origIP = nrl.UDPAddr.IP.To4()
+			}
+			newpacket := NRL21replace200and255dev(vv.CallSign, vv.SSID, nrl.Type, 200, nrl.CallSign, nrl.SSID, origIP, dev.getDMRID(), packet)
+			writeUDPPacketWithOOB(outConn, newpacket, addr, localIP, oob)
 
 			//普通设备不转发给255设备
 		} else if vvModel == 9 || vvModel == 255 || vv.SSID == 255 {
@@ -1432,7 +1536,7 @@ func forwardMsg(nrl *NRL21packet, packet []byte, dev *deviceInfo, conn *net.UDPC
 
 			//普通设备转发给普通设备
 		} else {
-			outConn.WriteToUDP(packet, addr)
+			writeUDPPacketWithOOB(outConn, packet, addr, localIP, oob)
 		}
 	}
 
@@ -1453,11 +1557,11 @@ func sendCtlToRoomDevices(nrl *NRL21packet, dev *deviceInfo, packet []byte, conn
 		if vv == dev || (vv.getStatus()&2) == 2 || vv.getDevModel() == 200 {
 			continue
 		}
-		addr, addrStr := vv.getUDPAddr()
+		addr, addrStr, localIP, oob := vv.getUDPEndpoint()
 		if addr == nil || nrl.UDPAddrStr == addrStr {
 			continue
 		}
-		outConn.WriteToUDP(packet, addr)
+		writeUDPPacketWithOOB(outConn, packet, addr, localIP, oob)
 	}
 }
 
@@ -1477,7 +1581,7 @@ func forwardCtl(nrl *NRL21packet, dev *deviceInfo, packet []byte, conn *net.UDPC
 		return
 	case 1: //只有一个设备，缺省为环路测试，报文原样返回
 		if outConn := udpConnOrGlobal(conn); outConn != nil {
-			outConn.WriteToUDP(packet, nrl.UDPAddr)
+			writeUDPPacket(outConn, packet, nrl.UDPAddr, nrl.LocalIP)
 		}
 
 		gp.connPool.setCtlState(nrl.UDPAddr, nrl.timeStamp)

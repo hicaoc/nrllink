@@ -45,8 +45,12 @@ func (j *jsonapi) httpOperatorLogList(w http.ResponseWriter, req *http.Request) 
 		return
 	}
 
-	// 非管理员只能查询自己的操作记录，防止泄露其他用户的信息（手机号、呼号等）
+	// 非管理员只能查询自己的操作记录；OIDC 临时用户没有本地用户 ID，禁止查询，防止 ID=0 越权读取匿名登录日志
 	if !checkrole(u, []string{"admin"}) {
+		if u.OIDCVirtual || u.ID <= 0 {
+			w.Write([]byte(`{"code":20000,"data":{"total":0,"items":[]}}`))
+			return
+		}
 		stb.OperatorID = fmt.Sprintf("%d", u.ID)
 	}
 

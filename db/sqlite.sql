@@ -1,12 +1,11 @@
 CREATE TABLE "devices" (
 	"id"	INTEGER UNIQUE COLLATE BINARY,
 	"name"	TEXT,
-	"dmrid"	TEXT,
-	"callsign" TEXT,
-	"ssid" INTEGER,
+	"dmrid"	INTEGER DEFAULT 0,
+	"callsign"	TEXT,
+	"ssid"	INTEGER,
 	"password"	TEXT,
 	"gird"	TEXT,
-	"ssid"	TEXT,
 	"dev_type"	INTEGER,
 	"dev_model"	INTEGER,
 	"group_id"	INTEGER,
@@ -17,6 +16,8 @@ CREATE TABLE "devices" (
 	"create_time"	TEXT,
 	"update_time"	TEXT,
 	"note"	TEXT,
+	"priority"	INTEGER DEFAULT 100,
+	"rf_type"	INTEGER DEFAULT 0,
 	PRIMARY KEY("id" AUTOINCREMENT)
 );
 
@@ -44,6 +45,7 @@ CREATE TABLE "servers" (
 	"udp_port"	INTEGER,
 	PRIMARY KEY("id" AUTOINCREMENT)
 );
+
 CREATE TABLE "public_groups" (
 	"id"	INTEGER UNIQUE,
 	"name"	TEXT,
@@ -51,7 +53,7 @@ CREATE TABLE "public_groups" (
 	"callsign"	TEXT,
 	"password"	TEXT,
 	"allow_dmrid"	TEXT,
-	"allow_callsign_ssid" TEXT,
+	"allow_callsign_ssid"	TEXT,
 	"ower_id"	INTEGER,
 	"devlist"	TEXT,
 	"master_server"	INTEGER,
@@ -87,6 +89,9 @@ CREATE TABLE "users" (
 	"pid"	TEXT,
 	"last_login_ip"	TEXT,
 	"expire_time"	TEXT,
+	"mdcid"	TEXT DEFAULT '',
+	"dmrid"	INTEGER DEFAULT 0,
+	"oidc_sub"	TEXT DEFAULT '',
 	PRIMARY KEY("id" AUTOINCREMENT)
 );
 
@@ -130,7 +135,7 @@ CREATE TABLE "roles" (
 	"name_key"	TEXT,
 	"name"	TEXT,
 	"description"	TEXT,
-	"routess"	TEXT,
+	"routes"	TEXT,
 	PRIMARY KEY("id" AUTOINCREMENT)
 );
 

@@ -8,7 +8,7 @@ System:
 Web:
     Path: /nrllink/www
     Port: "9000"
-    Token_Key: nrl1234
+    Token_Key: ""
     ICP: 皖ICP备2022007119号
     SSLCrt: ""
     SSLKey: ""

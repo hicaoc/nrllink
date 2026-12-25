@@ -13,8 +13,12 @@ import (
 func (j *jsonapi) httpServersList(w http.ResponseWriter, req *http.Request) {
 	sethttphead(w)
 
-	_, err := checktoken(w, req)
+	u, err := checktoken(w, req)
 	if err != nil {
+		return
+	}
+	if !checkrole(u, []string{"admin"}) {
+		w.Write([]byte(`{"code":20000,"data":{"message":"当前用户没有权限设置此参数"}}`))
 		return
 	}
 
@@ -77,13 +81,10 @@ func (j *jsonapi) httpUpdateServer(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// if checkrole(stb, []string{"admin"}) {
-	// 	w.Write([]byte("{"code":20000,"data":{"message":"内置账号，无法修改"}}"))
-	// 	return
-	// }
-
-	//stb.Area = u.Area
-	updateServer(stb)
+	if err := updateServer(stb); err != nil {
+		w.Write([]byte(`{"code":20000,"data":{"message":"服务器更新失败"}}`))
+		return
+	}
 
 	addOperatorLog(stb.String(), "修改服务器信息成功", u)
 
@@ -161,7 +162,10 @@ func (j *jsonapi) httpDeleteServer(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	deleteServer(stb)
+	if err := deleteServer(stb); err != nil {
+		w.Write([]byte(`{"code":20000,"data":{"isok":1,"message":"服务器删除失败"}}`))
+		return
+	}
 	addOperatorLog(stb.String(), "服务器删除成功", u)
 
 	w.Write([]byte(`{"code":20000,"data":{"isok":0,"message":"服务器删除成功"}}`))

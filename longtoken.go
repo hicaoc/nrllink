@@ -152,13 +152,19 @@ func verifyLongToken(ctx context.Context, rawToken string) (*Claims, error) {
 	if !info.Active || strings.TrimSpace(info.Sub) == "" {
 		return nil, errors.New("长期 token 无效")
 	}
+	if kind := strings.ToLower(strings.TrimSpace(info.Kind)); kind != "" && kind != "user" && kind != "device" {
+		return nil, errors.New("不支持的长期 token 类型")
+	}
 
+	sub := strings.TrimSpace(info.Sub)
 	claims := &Claims{
-		Username: strings.ToUpper(strings.TrimSpace(info.Sub)),
+		Username: strings.ToUpper(sub),
 		Name:     strings.TrimSpace(info.Username),
 		Roles:    []string{"ham"},
-		// 后续 getuser 查不到本地账号时，只有在 virtual_login 开启时才允许临时会话。
+		// 后续查本地账号时优先按已绑定 oidc_sub 匹配，禁止未绑定映射到管理账号；
+		// 查不到本地账号时，只有在 virtual_login 开启时才允许临时会话。
 		OIDCVirtual: true,
+		OIDCSub:     sub,
 	}
 	if claims.Name == "" {
 		claims.Name = claims.Username

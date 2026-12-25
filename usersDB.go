@@ -6,10 +6,17 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
 	//"github.com/lib/pq"
+)
+
+// dummyBcryptHash 用于用户不存在时的常量时间比对，避免通过登录响应延迟枚举账号。
+var (
+	dummyBcryptHash, _ = bcrypt.GenerateFromPassword([]byte("nrllink-dummy-timing-guard"), bcrypt.DefaultCost)
+	userCacheMu        sync.RWMutex
 )
 
 type userinfo struct {
@@ -79,10 +86,71 @@ type role struct {
 
 // }
 
-func getRoles(query string) []*role {
+func (s *userinfo) getExpireTime() string {
+	if s == nil {
+		return ""
+	}
+	userCacheMu.RLock()
+	defer userCacheMu.RUnlock()
+	return s.ExpireTime
+}
+
+func (s *userinfo) setExpireTime(expireTime string) {
+	if s == nil {
+		return
+	}
+	userCacheMu.Lock()
+	s.ExpireTime = expireTime
+	userCacheMu.Unlock()
+}
+
+func (s *userinfo) setAvatar(avatar string) {
+	if s == nil {
+		return
+	}
+	userCacheMu.Lock()
+	s.Avatar = avatar
+	userCacheMu.Unlock()
+}
+
+func (s *userinfo) setRadioIDs(dmrid, mdcid string) {
+	if s == nil {
+		return
+	}
+	userCacheMu.Lock()
+	s.DMRID = dmrid
+	s.MDCID = mdcid
+	userCacheMu.Unlock()
+}
+
+// normalizeRoles 拆分可能包含逗号的角色项并去空白、去重，
+// 防止通过 ["admin,master"] 等逗号拼接绕过角色权限检查。
+func normalizeRoles(roles []string) []string {
+	seen := make(map[string]struct{}, len(roles))
+	out := make([]string, 0, len(roles))
+	for _, item := range roles {
+		for _, part := range strings.Split(item, ",") {
+			r := strings.TrimSpace(part)
+			if r == "" {
+				continue
+			}
+			if _, ok := seen[r]; ok {
+				continue
+			}
+			seen[r] = struct{}{}
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func getRoles(includeAdmin bool) []*role {
 	rl := []*role{}
 
-	q := fmt.Sprintf("SELECT * FROM roles %v ", query)
+	q := "SELECT id, name_key, name, description, routes FROM roles"
+	if !includeAdmin {
+		q += " WHERE name_key != 'admin'"
+	}
 
 	rows, err := db.Query(q)
 
@@ -99,7 +167,7 @@ func getRoles(query string) []*role {
 		err = rows.Scan(&r.ID, &r.NameKey, &r.Name, &r.Description, &r.Routes)
 
 		if err != nil {
-			log.Println("select roles err :", err, query)
+			log.Println("select roles err :", err)
 			continue
 		}
 
@@ -107,7 +175,7 @@ func getRoles(query string) []*role {
 
 	}
 	if err := rows.Err(); err != nil {
-		log.Println("遍历角色列表错误: ", err, query)
+		log.Println("遍历角色列表错误: ", err)
 		return nil
 	}
 	//fmt.Println(emp)
@@ -176,19 +244,19 @@ func desensitizeUserList(users []userinfo, viewer *userinfo) {
 	}
 }
 
-// isBuiltinAdmin 判断是否为内置 admin 账号（拥有 admin 角色且账号名为 admin），
-// 只有该账号可以修改其他管理员的密码
+// isBuiltinAdmin 判断是否为内置 admin 账号（拥有 admin 角色且呼号为 ADMIN），
+// 仅按不可轻易冒充的 CallSign 判定，禁止仅通过修改 Name 为 "admin" 冒充内置管理员。
 func isBuiltinAdmin(u *userinfo) bool {
-	return checkrole(u, []string{"admin"}) &&
-		(strings.EqualFold(u.CallSign, "admin") || strings.EqualFold(u.Name, "admin"))
+	return u != nil && checkrole(u, []string{"admin"}) &&
+		strings.EqualFold(strings.TrimSpace(u.CallSign), "admin")
 }
 
 func getRoleByKey(key string) *role {
 
 	r := &role{}
 
-	row := db.QueryRow("SELECT * from roles where name_key=?", key)
-	err := row.Scan(&r.ID, &r.Name, &r.Name, &r.Description, &r.Routes)
+	row := db.QueryRow("SELECT id, name_key, name, description, routes from roles where name_key=?", key)
+	err := row.Scan(&r.ID, &r.NameKey, &r.Name, &r.Description, &r.Routes)
 	if err != nil {
 		log.Println("query role by key err:", err, r, key)
 	}
@@ -412,12 +480,14 @@ func getEmpListByRole(role string) ([]userinfo, int) {
 
 	emp := []userinfo{}
 
+	rolePattern := "%," + escapeLikePattern(strings.TrimSpace(role)) + ",%"
+
 	query := `SELECT id,name,callsign,gird,phone,birthday,mdcid,dmrid,
 	sex,avatar,address,roles,introduction,alarm_msg,status,update_time,last_login_time,
 	login_err_times,create_time,openid,nickname,pid,last_login_ip,expire_time FROM users
-	 where  roles like ?  ORDER BY id ASC`
+	 where (',' || roles || ',') like ? ESCAPE '\' ORDER BY id ASC`
 
-	rows, err := db.Query(query, "%"+role+"%")
+	rows, err := db.Query(query, rolePattern)
 
 	if err != nil {
 		log.Println("按角色查询用户列表错误: ", err, '\n', query)
@@ -438,7 +508,7 @@ func getEmpListByRole(role string) ([]userinfo, int) {
 			log.Println("getuser by username err :", err, "\n", query)
 			continue
 		}
-		r.Roles = strings.Split(roles, ",")
+		r.Roles = normalizeRoles([]string{roles})
 		emp = append(emp, r)
 	}
 	if err := rows.Err(); err != nil {
@@ -447,9 +517,9 @@ func getEmpListByRole(role string) ([]userinfo, int) {
 	}
 
 	var t int
-	q := `SELECT count(*) as total FROM users where  roles like ? `
+	q := `SELECT count(*) as total FROM users where (',' || roles || ',') like ? ESCAPE '\'`
 	//fmt.Println(q)
-	row := db.QueryRow(q, "%"+role+"%")
+	row := db.QueryRow(q, rolePattern)
 	err = row.Scan(&t)
 
 	if err != nil {
@@ -463,12 +533,15 @@ func getEmpListByRole(role string) ([]userinfo, int) {
 }
 
 func checkrole(emp *userinfo, roles []string) bool {
-
-	//db.Exec(`select  '{"admin"}' <@ roles from user where ` )
+	if emp == nil {
+		return false
+	}
 	for _, rv := range roles {
-		for _, v := range emp.Roles {
-			if v == rv {
-				return true
+		for _, item := range emp.Roles {
+			for _, part := range strings.Split(item, ",") {
+				if strings.TrimSpace(part) == rv {
+					return true
+				}
 			}
 		}
 	}
@@ -497,12 +570,16 @@ func loginCheck(password string, username string, ip string) ([]string, bool) {
 	row := db.QueryRow("SELECT password ,login_err_times,status,roles FROM users where phone=? or callsign=?", username, username)
 	err := row.Scan(&r.Password, &r.LoginErrTimes, &r.Status, &roles)
 	if err != nil {
+		// 无论账号是否存在均执行一次 bcrypt 比较，避免通过响应时延枚举有效账号
+		if len(dummyBcryptHash) > 0 {
+			_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(password))
+		}
 		// 不记录用户输入的密码，避免明文凭据落盘到日志
 		log.Println("login err:", err, username)
 		return nil, false
 	}
 
-	r.Roles = strings.Split(roles, ",")
+	r.Roles = normalizeRoles([]string{roles})
 
 	var passwordOK bool
 
@@ -569,6 +646,8 @@ func addUser(e *userinfo) error {
 
 	//	fmt.Println("user:", e)
 
+	e.Roles = normalizeRoles(e.Roles)
+	e.CallSign = strings.ToUpper(strings.TrimSpace(e.CallSign))
 	roles := strings.Join(e.Roles, ",")
 	query := `INSERT INTO users (pid,name,phone,sex,callsign,mdcid,dmrid,gird,address,birthday,introduction,nickname,openid,last_login_ip,last_login_time,
 		avatar,status,password,roles, alarm_msg,		
@@ -576,20 +655,10 @@ func addUser(e *userinfo) error {
 	VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
 		CURRENT_TIMESTAMP,0,CURRENT_TIMESTAMP)`
 
-	stmt, err := db.Prepare(query)
-
-	if err != nil {
-		log.Println("add user failed 1 , ", err, '\n', query)
-		return err
-	}
-
-	//	e.Avatar = "https://wpimg.wallstcn.com/f778738c-e4f8-4870-b634-56703b4acafe.gif"
 	e.Avatar = conf.WeiXin.AvatarURL
 
-	res, err := stmt.Exec(e.PID, e.Name, e.Phone, e.Sex, e.CallSign, e.MDCID, e.DMRID, e.Gird, e.Address, e.Birthday, e.Introduction, e.NickName, e.OpenID, e.LastLoginIP, e.LastLoginTime,
+	res, err := db.Exec(query, e.PID, e.Name, e.Phone, e.Sex, e.CallSign, e.MDCID, e.DMRID, e.Gird, e.Address, e.Birthday, e.Introduction, e.NickName, e.OpenID, e.LastLoginIP, e.LastLoginTime,
 		e.Avatar, e.Status, password, roles, e.AlarmMsg, e.ExpireTime)
-	// Named queries can use structs, so if you have an existing struct (i.e. person := &Person{}) that you have populated, you can pass it in as &person
-	//	tx.NamedExec("INSERT INTO person (first_name, last_name, email) VALUES (:first_name, :last_name, :email)", &Person{"Jane", "Citizen", "jane.citzen@example.com"})
 	if err != nil {
 		log.Println("add user failed 2, ", err, '\n', query)
 		return err
@@ -602,16 +671,26 @@ func addUser(e *userinfo) error {
 		return err
 	}
 
-	fmt.Println(id)
-
+	e.ID = int(id)
 	e.userinit()
-	userlist.Store(e.CallSign, e)
+	if e.Status == 1 {
+		userlist.Store(e.CallSign, e)
+	}
+	if e.MDCID != "" {
+		mdcidmap.Store(e.MDCID, e.CallSign)
+	}
+	if e.DMRID != "" && e.DMRID != "0" {
+		dmridmap.Store(e.DMRID, e.CallSign)
+	}
 
 	return nil
 
 }
 
 func deleteUser(e *userinfo) {
+	if e == nil {
+		return
+	}
 
 	_, err := db.Exec("delete from users where id=?", e.ID)
 	if err != nil {
@@ -620,23 +699,31 @@ func deleteUser(e *userinfo) {
 	}
 
 	userlist.Delete(e.CallSign)
+	if e.MDCID != "" {
+		mdcidmap.Delete(e.MDCID)
+	}
+	if e.DMRID != "" {
+		dmridmap.Delete(e.DMRID)
+	}
 
 }
 
 func updateUser(e *userinfo) error {
 
+	old, oldErr := getuserByID(e.ID)
+
 	// 前端列表返回的是脱敏后的手机号/身份证号，带 * 的回传值不写入库，保持原值
-	if strings.Contains(e.Phone, "*") || strings.Contains(e.PID, "*") {
-		if old, err := getuserByID(e.ID); err == nil {
-			if strings.Contains(e.Phone, "*") {
-				e.Phone = old.Phone
-			}
-			if strings.Contains(e.PID, "*") {
-				e.PID = old.PID
-			}
+	if (strings.Contains(e.Phone, "*") || strings.Contains(e.PID, "*")) && oldErr == nil {
+		if strings.Contains(e.Phone, "*") {
+			e.Phone = old.Phone
+		}
+		if strings.Contains(e.PID, "*") {
+			e.PID = old.PID
 		}
 	}
 
+	e.Roles = normalizeRoles(e.Roles)
+	e.CallSign = strings.ToUpper(strings.TrimSpace(e.CallSign))
 	roles := strings.Join(e.Roles, ",")
 
 	_, err := db.Exec(`update users set name=?,phone=?,sex=?,callsign=?,	mdcid=?,dmrid=?,gird=?,address=?,birthday=?,introduction=?,
@@ -672,10 +759,58 @@ func updateUser(e *userinfo) error {
 
 	}
 
-	e.userinit()
-	userlist.Store(e.CallSign, e)
-	mdcidmap.Store(e.MDCID, e.CallSign)
-	dmridmap.Store(e.DMRID, e.CallSign)
+	// 清理旧的呼号/MDCID/DMRID 缓存索引，并原地更新内存用户元数据以保留私有房间与在线连接池。
+	oldCallsign := e.CallSign
+	if oldErr == nil {
+		oldCallsign = old.CallSign
+		if old.MDCID != "" && old.MDCID != e.MDCID {
+			mdcidmap.Delete(old.MDCID)
+		}
+		if old.DMRID != "" && old.DMRID != e.DMRID {
+			dmridmap.Delete(old.DMRID)
+		}
+		if old.CallSign != "" && old.CallSign != e.CallSign {
+			userlist.Delete(old.CallSign)
+		}
+	}
+
+	if e.Status != 1 {
+		userlist.Delete(e.CallSign)
+	} else if cached, ok := userlist.Load(oldCallsign); ok {
+		cu := cached.(*userinfo)
+		userCacheMu.Lock()
+		cu.Name = e.Name
+		cu.Phone = e.Phone
+		cu.Sex = e.Sex
+		cu.CallSign = e.CallSign
+		cu.MDCID = e.MDCID
+		cu.DMRID = e.DMRID
+		cu.Gird = e.Gird
+		cu.Address = e.Address
+		cu.Birthday = e.Birthday
+		cu.Introduction = e.Introduction
+		cu.Avatar = e.Avatar
+		cu.Status = e.Status
+		cu.AlarmMsg = e.AlarmMsg
+		cu.ExpireTime = e.ExpireTime
+		cu.Roles = append([]string(nil), e.Roles...)
+		cu.PID = e.PID
+		cu.OIDCVirtual = false
+		userCacheMu.Unlock()
+		if oldCallsign != e.CallSign {
+			userlist.Store(e.CallSign, cu)
+		}
+	} else {
+		e.userinit()
+		userlist.Store(e.CallSign, e)
+	}
+
+	if e.MDCID != "" {
+		mdcidmap.Store(e.MDCID, e.CallSign)
+	}
+	if e.DMRID != "" && e.DMRID != "0" {
+		dmridmap.Store(e.DMRID, e.CallSign)
+	}
 
 	return nil
 
@@ -691,8 +826,7 @@ func updateUseravatar(e *userinfo) error {
 	}
 
 	if u, okok := userlist.Load(e.CallSign); okok {
-		u.(*userinfo).Avatar = e.Avatar
-
+		u.(*userinfo).setAvatar(e.Avatar)
 	}
 
 	return nil
@@ -716,22 +850,20 @@ func updateweixininfo(e wxUserInfo, studentid int) error {
 }
 
 func updateUserPassword(id int, password string) error {
-
-	if password != "" {
-
-		password, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
-
-		if err != nil {
-			return err
-		}
-		//	fmt.Println("password:", e.Password, len(e.Password))
-		_, err = db.Exec("update users set password=?  where id=?", password, id)
-		if err != nil {
-			log.Println("update user password failed, ", err)
-			return errors.New("passord update err")
-		}
-
+	if strings.TrimSpace(password) == "" {
+		return errors.New("password cannot be empty")
 	}
+
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return err
+	}
+	_, err = db.Exec("update users set password=?  where id=?", hash, id)
+	if err != nil {
+		log.Println("update user password failed, ", err)
+		return errors.New("passord update err")
+	}
+
 	return nil
 
 }
@@ -762,22 +894,31 @@ func updateUserProfile(id int, dmrid string, mdcid string, avatar string, passwo
 		return err
 	}
 
+	// 原地更新已缓存用户元数据，保留原有私有房间 Groups 与在线连接池，避免改资料踢掉在线设备。
 	if oldUser, ok := userlist.Load(u.CallSign); ok {
 		old := oldUser.(*userinfo)
-		if old.MDCID != "" && old.MDCID != u.MDCID {
-			mdcidmap.Delete(old.MDCID)
+		userCacheMu.Lock()
+		oldMDC := old.MDCID
+		oldDMR := old.DMRID
+		old.DMRID = u.DMRID
+		old.MDCID = u.MDCID
+		old.Avatar = u.Avatar
+		old.UpdateTime = u.UpdateTime
+		userCacheMu.Unlock()
+		if oldMDC != "" && oldMDC != u.MDCID {
+			mdcidmap.Delete(oldMDC)
 		}
-		if old.DMRID != "" && old.DMRID != u.DMRID {
-			dmridmap.Delete(old.DMRID)
+		if oldDMR != "" && oldDMR != u.DMRID {
+			dmridmap.Delete(oldDMR)
 		}
+	} else {
+		u.userinit()
+		userlist.Store(u.CallSign, u)
 	}
-
-	u.userinit()
-	userlist.Store(u.CallSign, u)
 	if u.MDCID != "" {
 		mdcidmap.Store(u.MDCID, u.CallSign)
 	}
-	if u.DMRID != "" {
+	if u.DMRID != "" && u.DMRID != "0" {
 		dmridmap.Store(u.DMRID, u.CallSign)
 	}
 

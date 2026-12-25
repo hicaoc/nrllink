@@ -81,9 +81,21 @@ func (d *deviceInfo) opusDecoderFor(streamKey string) (*nrlOpusDecoder, error) {
 		d.opusDecoders = make(map[string]*nrlOpusDecoder)
 	}
 	if len(d.opusDecoders) >= opusMaxStreamsPerDevice {
-		for key := range d.opusDecoders {
-			delete(d.opusDecoders, key)
-			break
+		var oldestKey string
+		var oldestTime time.Time
+		first := true
+		for key, dec := range d.opusDecoders {
+			dec.mu.Lock()
+			lu := dec.lastUse
+			dec.mu.Unlock()
+			if first || lu.Before(oldestTime) {
+				first = false
+				oldestKey = key
+				oldestTime = lu
+			}
+		}
+		if oldestKey != "" {
+			delete(d.opusDecoders, oldestKey)
 		}
 	}
 	d.opusDecoders[streamKey] = decoder

@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -246,8 +247,12 @@ func (c *config) init() {
 }
 
 // save 将当前配置持久化回 yaml 配置文件。
-// 先写临时文件再 rename，避免写一半把原文件写坏。
+// 先写临时文件再 rename，避免写一半把原文件写坏；权限收紧为 0600 保护密钥字段。
+var confSaveMu sync.Mutex
+
 func (c *config) save() error {
+	confSaveMu.Lock()
+	defer confSaveMu.Unlock()
 
 	confLock.RLock()
 	b, err := yaml.Marshal(c)
@@ -257,20 +262,40 @@ func (c *config) save() error {
 		return err
 	}
 
-	tmp := confPath + ".tmp"
-	if err := os.WriteFile(tmp, b, 0644); err != nil {
+	dir := filepath.Dir(confPath)
+	tmpFile, err := os.CreateTemp(dir, ".udphub-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := tmpFile.Name()
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if _, err := tmpFile.Write(b); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 
 	// 覆盖前把现有配置备份到 .bak，写坏或误改时可手动恢复
 	if old, err := os.ReadFile(confPath); err == nil {
-		if err := os.WriteFile(confPath+".bak", old, 0644); err != nil {
-			os.Remove(tmp)
+		if err := os.WriteFile(confPath+".bak", old, 0o600); err != nil {
+			_ = os.Remove(tmp)
 			return fmt.Errorf("backup config: %w", err)
 		}
 	}
 
-	return os.Rename(tmp, confPath)
+	if err := os.Rename(tmp, confPath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // Exist 判断文件存在
@@ -286,11 +311,22 @@ func getDB() *sql.DB {
 
 	var err error
 
-	db, err = sql.Open("sqlite", conf.System.DBfile)
+	dsn := conf.System.DBfile
+	if dsn != ":memory:" && !strings.Contains(dsn, "?") {
+		dsn += "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"
+	}
+	db, err = sql.Open("sqlite", dsn)
 
 	if err != nil {
 		log.Fatal(err)
-		os.Exit(1)
+	}
+
+	// SQLite 单写者架构：限制连接数为 1 并配合 WAL + busy_timeout，彻底消除多连接并发写导致的 SQLITE_BUSY
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+
+	if err = db.Ping(); err != nil {
+		log.Fatal("ping sqlite db failed:", err)
 	}
 
 	return db
@@ -298,21 +334,12 @@ func getDB() *sql.DB {
 
 func updatedb() {
 	sqlStatements := []string{
-		//"ALTER TABLE devices ADD COLUMN callsign TEXT DEFAULT '';",
 		"ALTER TABLE devices ADD COLUMN priority INTEGER DEFAULT 100;",
-		//"ALTER TABLE devices RENAME COLUMN cpuid TO dmrid;",
-
-		"ALTER TABLE users ADD COLUMN mdcid string DEFAULT '';",
-
+		"ALTER TABLE users ADD COLUMN mdcid TEXT DEFAULT '';",
 		"UPDATE roles SET name='超级管理员', description='非常厉害的管理员' WHERE name_key='master';",
-
 		"ALTER TABLE devices ADD COLUMN dmrid INTEGER DEFAULT 0;",
 		"ALTER TABLE users ADD COLUMN dmrid INTEGER DEFAULT 0;",
 		"ALTER TABLE users ADD COLUMN expire_time TEXT DEFAULT '';",
-		//"update devices set dmrid='';",
-		//"ALTER TABLE public_groups ADD COLUMN allow_callsign_ssid TEXT DEFAULT '';",
-		//"CREATE UNIQUE INDEX idx_ssid_callsign ON devices (ssid, callsign);",
-		//"CREATE UNIQUE INDEX idx_name_unique ON public_groups(name);",
 
 		`CREATE TABLE IF NOT EXISTS billing_packages (
 			id INTEGER UNIQUE,
@@ -348,27 +375,30 @@ func updatedb() {
 			PRIMARY KEY("id" AUTOINCREMENT)
 		);`,
 
-		"DELETE FROM users WHERE id NOT IN ( SELECT MIN(id) FROM users GROUP BY phone );",
-		"DROP INDEX idx_phone_unique ;",
-		"DROP INDEX idx_callsign_unique",
-		"CREATE UNIQUE INDEX idx_users_phone_unique ON users(phone);",
-		"CREATE UNIQUE INDEX idx_users_callsign_unique ON users(callsign);",
+		"DROP INDEX IF EXISTS idx_phone_unique;",
+		"DROP INDEX IF EXISTS idx_callsign_unique;",
+		"CREATE UNIQUE INDEX IF NOT EXISTS idx_users_phone_unique ON users(phone);",
+		"CREATE UNIQUE INDEX IF NOT EXISTS idx_users_callsign_unique ON users(callsign);",
 
-		//OIDC 集中认证：users 表记录 OIDC sub 用于账号绑定
+		// OIDC 集中认证：users 表记录 OIDC sub 用于账号绑定
 		"ALTER TABLE users ADD COLUMN oidc_sub TEXT;",
 		"CREATE INDEX IF NOT EXISTS idx_users_oidc_sub ON users(oidc_sub);",
+
+		// 常用查询索引补齐，避免全表扫描
+		"CREATE INDEX IF NOT EXISTS idx_devices_group_id ON devices(group_id);",
+		"CREATE INDEX IF NOT EXISTS idx_devices_dmrid ON devices(dmrid);",
+		"CREATE INDEX IF NOT EXISTS idx_billing_orders_user_id ON billing_orders(user_id);",
+		"CREATE INDEX IF NOT EXISTS idx_operator_log_operator_id ON operator_log(operator_id);",
 	}
 
 	// 逐条执行 SQL 语句并输出日志
 	for _, stmt := range sqlStatements {
-		log.Printf("Executing SQL: %s\n", stmt) // 输出当前执行的 SQL
 		_, err := db.Exec(stmt)
 		if err != nil {
-			// 如果执行出错，打印错误日志
-			log.Printf("Error executing statement: %s\nError: %v\n", stmt, err)
-		} else {
-			// 如果执行成功，打印成功日志
-			log.Printf("Successfully executed: %s\n", stmt)
+			// 已存在的列会报 duplicate column name，属于幂等迁移正常情况
+			if !strings.Contains(err.Error(), "duplicate column name") {
+				log.Printf("Migration statement warning: %s -> %v\n", stmt, err)
+			}
 		}
 	}
 }

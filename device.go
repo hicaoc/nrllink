@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -383,7 +384,12 @@ func (j *jsonapi) httpUpdateDevice(w http.ResponseWriter, req *http.Request) {
 	}
 
 	if !checkrole(u, []string{"admin"}) {
+		// 非管理员禁止修改优先级、封禁状态、设备型号与认证状态，防止自解封或伪造 200/255 互联设备
 		stb.Priority = dev.Priority
+		stb.Status = dev.Status
+		stb.DevModel = dev.DevModel
+		stb.DevType = dev.DevType
+		stb.ISCerted = dev.ISCerted
 	}
 
 	// Password 字段已改为 json:"-" 不参与 JSON 序列化，单独从请求体解析（空表示不修改密码）
@@ -688,21 +694,21 @@ func (j *jsonapi) httpChangeDeviceParm(w http.ResponseWriter, req *http.Request)
 		return
 	}
 
-	callsign := req.Form["callsign"][0]
-	ssid := req.Form["ssid"][0]
+	callsign := strings.TrimSpace(req.FormValue("callsign"))
+	ssid := strings.TrimSpace(req.FormValue("ssid"))
 	callsignssid := callsign + "-" + ssid
+
+	if callsign == "" || ssid == "" {
+		log.Println("device parm query  err")
+		w.Write(ResParmErr)
+		return
+	}
 
 	if !checkrole(u, []string{"admin"}) && u.CallSign != callsign {
 		log.Println("device parm query  err")
 		w.Write(ResRightErr)
 		return
 
-	}
-
-	if callsign == "" || ssid == "" {
-		log.Println("device parm query  err")
-		w.Write(ResParmErr)
-		return
 	}
 
 outerLoop:
@@ -806,7 +812,7 @@ outerLoop:
 
 		case "local_ipaddr", "gateway", "netmask", "dns_ipaddr", "dest_domainname":
 
-			ipparm := ipparm{32, req.Form["local_ipaddr"][0], 36, req.Form["gateway"][0], 40, req.Form["netmask"][0], 44, req.Form["dns_ipaddr"][0], 80, req.Form["dest_domainname"][0]}
+			ipparm := ipparm{32, req.FormValue("local_ipaddr"), 36, req.FormValue("gateway"), 40, req.FormValue("netmask"), 44, req.FormValue("dns_ipaddr"), 80, req.FormValue("dest_domainname")}
 			_, err := changeDeviceIPParm(callsignssid, ipparm)
 			if err != nil {
 				w.Write([]byte(`{"code":20001,"data":{"message":"改变IP失败,IP不正确"}}`))
@@ -817,6 +823,18 @@ outerLoop:
 			break outerLoop
 
 		case "newcallsignssid":
+			if len(v) == 0 {
+				w.Write(ResParmErr)
+				return
+			}
+			// 非管理员仅允许修改自己呼号下的 SSID，禁止将设备呼号改写为他人呼号
+			if !checkrole(u, []string{"admin"}) {
+				newCS, _, ok := strings.Cut(strings.TrimSpace(v[0]), "-")
+				if !ok || !strings.EqualFold(newCS, u.CallSign) {
+					w.Write(ResRightErr)
+					return
+				}
+			}
 
 			_, err := changeDeviceCallsignSSIDParm(callsignssid, v[0])
 			if err != nil {

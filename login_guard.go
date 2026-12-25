@@ -14,6 +14,8 @@ const (
 	loginGuardMaxAccounts = 5                // 窗口期内尝试不同账号达到此数量即封锁
 	loginGuardWindow      = 15 * time.Minute // 账号枚举统计窗口
 	loginGuardBlockTime   = 15 * time.Minute // 封锁时长
+	loginGuardMaxEntries  = 10000            // 内存表最大 IP 数，防 OOM
+	rateLimiterMaxEntries = 10000            // 限频表最大 key 数，防 OOM
 )
 
 type loginFailure struct {
@@ -23,8 +25,8 @@ type loginFailure struct {
 
 type ipLoginState struct {
 	failures     []loginFailure // 窗口期内的失败记录（成功即清零）
-	accountFails map[string]int // 每个账号的连续失败次数
 	blockedUntil time.Time
+	lastSeen     time.Time
 }
 
 // ipLoginGuard 内存版登录保护：按客户端 IP 统计连续失败次数与账号枚举行为，
@@ -36,29 +38,47 @@ type ipLoginGuard struct {
 
 var loginGuard = &ipLoginGuard{states: make(map[string]*ipLoginState)}
 
-// clientIP 优先取反向代理透传的 X-Forwarded-For 首个地址，否则取 RemoteAddr。
-// 安全：只有当直连对端是本机回环（同机部署的反向代理）时才信任 XFF，
-// 否则攻击者可伪造该头绕过 IP 级登录保护或命中 127.0.0.1 白名单。
+// isLoopbackHost 判断地址是否为本机回环地址。
+func isLoopbackHost(host string) bool {
+	if host == "127.0.0.1" || host == "::1" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// clientIP 解析真实客户端 IP。
+// 仅当直连对端为本机回环（同机反代）时读取代理头：
+// 1. 优先读取反代覆盖写入的 X-Real-IP；
+// 2. 否则从 X-Forwarded-For 右侧（反代最后追加的可信端）向左取第一个非回环合法 IP，
+//    防止攻击者通过伪造最左值 X-Forwarded-For: 127.0.0.1 绕过防爆破或封锁他人 IP。
 func clientIP(req *http.Request) string {
 	host, _, err := net.SplitHostPort(req.RemoteAddr)
 	if err != nil {
 		host = req.RemoteAddr
 	}
-	if host == "127.0.0.1" || host == "::1" {
-		if xff := req.Header.Get("X-Forwarded-For"); xff != "" {
-			if i := strings.Index(xff, ","); i >= 0 {
-				return strings.TrimSpace(xff[:i])
+	if isLoopbackHost(host) {
+		if xri := strings.TrimSpace(req.Header.Get("X-Real-IP")); xri != "" {
+			if ip := net.ParseIP(xri); ip != nil && !ip.IsLoopback() {
+				return ip.String()
 			}
-			return strings.TrimSpace(xff)
+		}
+		if xff := req.Header.Get("X-Forwarded-For"); xff != "" {
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				candidate := strings.TrimSpace(parts[i])
+				if ip := net.ParseIP(candidate); ip != nil && !ip.IsLoopback() {
+					return ip.String()
+				}
+			}
 		}
 	}
 	return host
 }
 
-// blocked 判断 IP 当前是否处于封锁期；封锁期满时顺便清理状态
-// loginGuardSkip 本机回环地址不执行登录保护策略（本机调试、健康检查等场景）
+// loginGuardSkip 本机直连回环地址不执行登录保护策略（本机调试、健康检查等场景）
 func loginGuardSkip(ip string) bool {
-	return ip == "127.0.0.1"
+	return isLoopbackHost(ip)
 }
 
 func (g *ipLoginGuard) blocked(ip string) bool {
@@ -91,6 +111,36 @@ func (g *ipLoginGuard) recordSuccess(ip string) {
 	delete(g.states, ip)
 }
 
+// pruneLocked 在表超限时清理已过期条目，防止内存无限增长。
+func (g *ipLoginGuard) pruneLocked(now time.Time) {
+	if len(g.states) < loginGuardMaxEntries {
+		return
+	}
+	cutoff := now.Add(-loginGuardWindow)
+	for k, st := range g.states {
+		if !st.blockedUntil.IsZero() && now.After(st.blockedUntil) {
+			delete(g.states, k)
+			continue
+		}
+		if st.blockedUntil.IsZero() && st.lastSeen.Before(cutoff) {
+			delete(g.states, k)
+		}
+	}
+	// 若仍超限（遭遇极端洪泛），淘汰部分最旧未封锁记录
+	if len(g.states) >= loginGuardMaxEntries {
+		removed := 0
+		for k, st := range g.states {
+			if st.blockedUntil.IsZero() {
+				delete(g.states, k)
+				removed++
+				if removed >= loginGuardMaxEntries/4 {
+					break
+				}
+			}
+		}
+	}
+}
+
 // recordFailure 记录一次登录失败，命中封锁规则时返回 true
 func (g *ipLoginGuard) recordFailure(ip, account string) bool {
 	if loginGuardSkip(ip) {
@@ -102,9 +152,11 @@ func (g *ipLoginGuard) recordFailure(ip, account string) bool {
 	now := time.Now()
 	st := g.states[ip]
 	if st == nil {
-		st = &ipLoginState{accountFails: make(map[string]int)}
+		g.pruneLocked(now)
+		st = &ipLoginState{}
 		g.states[ip] = st
 	}
+	st.lastSeen = now
 
 	// 只保留统计窗口内的失败记录
 	cutoff := now.Add(-loginGuardWindow)
@@ -117,25 +169,26 @@ func (g *ipLoginGuard) recordFailure(ip, account string) bool {
 	account = strings.ToUpper(strings.TrimSpace(account))
 	st.failures = append(kept, loginFailure{account: account, at: now})
 
-	// 规则1：同一账号连续登录错误达到上限，封锁IP（该账号登录成功会清零计数）
-	st.accountFails[account]++
-	if st.accountFails[account] >= loginGuardMaxFails {
+	// 规则1：窗口期内同一账号连续登录错误达到上限，封锁 IP（成功登录会清零）
+	sameAccountFails := 0
+	accounts := make(map[string]struct{}, loginGuardMaxAccounts)
+	for _, f := range st.failures {
+		accounts[f.account] = struct{}{}
+		if f.account == account {
+			sameAccountFails++
+		}
+	}
+	if sameAccountFails >= loginGuardMaxFails {
 		st.blockedUntil = now.Add(loginGuardBlockTime)
 		st.failures = nil
-		st.accountFails = make(map[string]int)
 		log.Printf("登录保护：IP %v 连续 %v 次登录错误，封锁 %v", ip, loginGuardMaxFails, loginGuardBlockTime)
 		return true
 	}
 
-	// 规则2：窗口期内用多个不同账号（呼号或手机号）尝试登录，封锁IP
-	accounts := make(map[string]struct{}, loginGuardMaxAccounts)
-	for _, f := range st.failures {
-		accounts[f.account] = struct{}{}
-	}
+	// 规则2：窗口期内用多个不同账号（呼号或手机号）尝试登录，封锁 IP
 	if len(accounts) >= loginGuardMaxAccounts {
 		st.blockedUntil = now.Add(loginGuardBlockTime)
 		st.failures = nil
-		st.accountFails = make(map[string]int)
 		log.Printf("登录保护：IP %v 在 %v 内尝试 %v 个不同账号登录，封锁 %v",
 			ip, loginGuardWindow, loginGuardMaxAccounts, loginGuardBlockTime)
 		return true
@@ -163,6 +216,15 @@ func (l *rateLimiter) allow(key string) bool {
 
 	now := time.Now()
 	cutoff := now.Add(-l.window)
+
+	if len(l.records) >= rateLimiterMaxEntries {
+		for k, times := range l.records {
+			if len(times) == 0 || !times[len(times)-1].After(cutoff) {
+				delete(l.records, k)
+			}
+		}
+	}
+
 	kept := l.records[key][:0]
 	for _, t := range l.records[key] {
 		if t.After(cutoff) {

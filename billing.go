@@ -57,10 +57,12 @@ type billingOrder struct {
 	PaidAt        string `json:"paid_at" db:"paid_at"`
 	ExpireBefore  string `json:"expire_before" db:"expire_before"`
 	ExpireAfter   string `json:"expire_after" db:"expire_after"`
-	RawNotify     string `json:"raw_notify" db:"raw_notify"`
+	RawNotify     string `json:"-" db:"raw_notify"`
 	CreateTime    string `json:"create_time" db:"create_time"`
 	UpdateTime    string `json:"update_time" db:"update_time"`
 }
+
+var wechatPayHTTPClient = &http.Client{Timeout: 15 * time.Second}
 
 type billingOrderReq struct {
 	PackageID  int    `json:"package_id"`
@@ -140,7 +142,7 @@ func refreshDeviceAccountExpired(dev *deviceInfo, now time.Time) bool {
 			dev.LastExpireCheck = checkTime
 			dev.expireMu.Unlock()
 			if old, ok := userlist.Load(u.CallSign); ok {
-				old.(*userinfo).ExpireTime = u.ExpireTime
+				old.(*userinfo).setExpireTime(u.ExpireTime)
 			}
 		}()
 	}
@@ -247,7 +249,15 @@ func deleteBillingPackage(id int) error {
 }
 
 func generateOutTradeNo(userID int) string {
-	return fmt.Sprintf("NRL%d%s", userID, time.Now().Format("20060102150405"))
+	suffix, err := randomString(6)
+	if err != nil {
+		suffix = strconv.FormatInt(time.Now().UnixNano()%1000000, 10)
+	}
+	no := fmt.Sprintf("NRL%d%s%s", userID, time.Now().Format("20060102150405"), suffix)
+	if len(no) > 32 {
+		no = no[:32]
+	}
+	return no
 }
 
 func createBillingOrder(u *userinfo, p *billingPackage) (*billingOrder, error) {
@@ -301,31 +311,83 @@ func extendUserExpireTime(userID int, months int) (string, string, error) {
 		return "", "", err
 	}
 	if cached, ok := userlist.Load(u.CallSign); ok {
-		cached.(*userinfo).ExpireTime = expireAfter
+		cached.(*userinfo).setExpireTime(expireAfter)
 	}
 	return u.ExpireTime, expireAfter, nil
 }
 
+// markBillingOrderPaid 使用单个事务 + 条件 CAS (WHERE status != 'SUCCESS') 保证幂等，
+// 防止微信支付回调与主动查单并发触发同一笔订单重复累加到期时间。
 func markBillingOrderPaid(outTradeNo, transactionID, payerOpenID, paidAt, raw string) (*billingOrder, error) {
-	o, err := getBillingOrder(outTradeNo)
-	if err != nil {
-		return nil, err
-	}
-	if o.Status == billingStatusSuccess {
-		return o, nil
-	}
-
-	expireBefore, expireAfter, err := extendUserExpireTime(o.UserID, o.Months)
-	if err != nil {
-		return nil, err
-	}
+	outTradeNo = strings.TrimSpace(outTradeNo)
 	if paidAt == "" {
 		paidAt = time.Now().Format("2006-01-02 15:04:05")
 	}
-	_, err = db.Exec(`UPDATE billing_orders SET status=?,transaction_id=?,payer_openid=?,paid_at=?,expire_before=?,expire_after=?,raw_notify=?,update_time=CURRENT_TIMESTAMP WHERE out_trade_no=?`,
-		billingStatusSuccess, transactionID, payerOpenID, paidAt, expireBefore, expireAfter, raw, outTradeNo)
+
+	tx, err := db.Begin()
 	if err != nil {
 		return nil, err
+	}
+	defer tx.Rollback()
+
+	var (
+		userID int
+		months int
+		status string
+	)
+	if err := tx.QueryRow(`SELECT user_id, months, status FROM billing_orders WHERE out_trade_no=?`, outTradeNo).
+		Scan(&userID, &months, &status); err != nil {
+		return nil, err
+	}
+	if status == billingStatusSuccess {
+		_ = tx.Rollback()
+		return getBillingOrder(outTradeNo)
+	}
+
+	// 原子抢占订单成功状态，仅成功更新 1 行时才允许延长用户到期时间
+	res, err := tx.Exec(`UPDATE billing_orders
+		SET status=?, transaction_id=?, payer_openid=?, paid_at=?, raw_notify=?, update_time=CURRENT_TIMESTAMP
+		WHERE out_trade_no=? AND status!=?`,
+		billingStatusSuccess, transactionID, payerOpenID, paidAt, raw, outTradeNo, billingStatusSuccess)
+	if err != nil {
+		return nil, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if affected == 0 {
+		_ = tx.Rollback()
+		return getBillingOrder(outTradeNo)
+	}
+
+	var callsign, expireBefore string
+	if err := tx.QueryRow(`SELECT callsign, COALESCE(expire_time,'') FROM users WHERE id=?`, userID).
+		Scan(&callsign, &expireBefore); err != nil {
+		return nil, err
+	}
+
+	now := time.Now()
+	base := now
+	if t, ok := parseAccountExpireTime(expireBefore); ok && t.After(now) {
+		base = t
+	}
+	expireAfter := base.AddDate(0, months, 0).Format("2006-01-02 15:04:05")
+
+	if _, err := tx.Exec(`UPDATE users SET expire_time=?, update_time=CURRENT_TIMESTAMP WHERE id=?`, expireAfter, userID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`UPDATE billing_orders SET expire_before=?, expire_after=?, update_time=CURRENT_TIMESTAMP WHERE out_trade_no=?`,
+		expireBefore, expireAfter, outTradeNo); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	if cached, ok := userlist.Load(callsign); ok {
+		cached.(*userinfo).setExpireTime(expireAfter)
 	}
 	return getBillingOrder(outTradeNo)
 }
@@ -360,9 +422,9 @@ func createWechatNativeOrder(order *billingOrder) error {
 		return err
 	}
 	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("微信下单失败: %s", string(respBody))
+		return fmt.Errorf("微信下单失败: status=%d", resp.StatusCode)
 	}
 
 	var result struct {
@@ -393,17 +455,22 @@ func queryWechatOrder(outTradeNo string) (*billingOrder, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("微信查单失败: %s", string(respBody))
+		return nil, fmt.Errorf("微信查单失败: status=%d", resp.StatusCode)
 	}
 
 	var result struct {
+		AppID         string `json:"appid"`
+		MchID         string `json:"mchid"`
 		TradeState    string `json:"trade_state"`
 		OutTradeNo    string `json:"out_trade_no"`
 		TransactionID string `json:"transaction_id"`
 		SuccessTime   string `json:"success_time"`
-		Payer         struct {
+		Amount        struct {
+			Total int `json:"total"`
+		} `json:"amount"`
+		Payer struct {
 			OpenID string `json:"openid"`
 		} `json:"payer"`
 	}
@@ -411,6 +478,14 @@ func queryWechatOrder(outTradeNo string) (*billingOrder, error) {
 		return nil, err
 	}
 	if result.TradeState == billingStatusSuccess {
+		wp := conf.Billing.WechatPay
+		if (wp.MchID != "" && result.MchID != "" && result.MchID != wp.MchID) ||
+			(wp.AppID != "" && result.AppID != "" && result.AppID != wp.AppID) ||
+			(result.Amount.Total > 0 && result.Amount.Total != o.AmountCents) {
+			log.Printf("billing query mismatch for %s: mchid=%s appid=%s total=%d want=%d",
+				outTradeNo, result.MchID, result.AppID, result.Amount.Total, o.AmountCents)
+			return nil, errors.New("微信订单金额或商户校验失败")
+		}
 		paidAt := result.SuccessTime
 		if t, err := time.Parse(time.RFC3339, result.SuccessTime); err == nil {
 			paidAt = t.Local().Format("2006-01-02 15:04:05")
@@ -435,7 +510,7 @@ func wechatPayRequest(method, path string, body []byte) (*http.Response, error) 
 		return nil, err
 	}
 	req.Header.Set("Authorization", auth)
-	return http.DefaultClient.Do(req)
+	return wechatPayHTTPClient.Do(req)
 }
 
 func wechatPayAuthorization(method, canonicalURL string, body []byte) (string, error) {
@@ -684,11 +759,16 @@ func (j *jsonapi) httpBillingWechatNotify(w http.ResponseWriter, req *http.Reque
 		return
 	}
 	var tx struct {
+		AppID         string `json:"appid"`
+		MchID         string `json:"mchid"`
 		OutTradeNo    string `json:"out_trade_no"`
 		TransactionID string `json:"transaction_id"`
 		TradeState    string `json:"trade_state"`
 		SuccessTime   string `json:"success_time"`
-		Payer         struct {
+		Amount        struct {
+			Total int `json:"total"`
+		} `json:"amount"`
+		Payer struct {
 			OpenID string `json:"openid"`
 		} `json:"payer"`
 	}
@@ -697,6 +777,25 @@ func (j *jsonapi) httpBillingWechatNotify(w http.ResponseWriter, req *http.Reque
 		return
 	}
 	if tx.TradeState == billingStatusSuccess {
+		order, err := getBillingOrder(tx.OutTradeNo)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				writeWechatNotifyResult(w, "SUCCESS", "成功")
+				return
+			}
+			log.Println("billing notify get order failed:", err)
+			writeWechatNotifyResult(w, "FAIL", "订单查询失败")
+			return
+		}
+		wp := conf.Billing.WechatPay
+		if (wp.MchID != "" && tx.MchID != wp.MchID) ||
+			(wp.AppID != "" && tx.AppID != wp.AppID) ||
+			(tx.Amount.Total != order.AmountCents) {
+			log.Printf("billing notify mismatch for %s: mchid=%s appid=%s total=%d want=%d",
+				tx.OutTradeNo, tx.MchID, tx.AppID, tx.Amount.Total, order.AmountCents)
+			writeWechatNotifyResult(w, "FAIL", "订单校验失败")
+			return
+		}
 		paidAt := tx.SuccessTime
 		if t, err := time.Parse(time.RFC3339, tx.SuccessTime); err == nil {
 			paidAt = t.Local().Format("2006-01-02 15:04:05")

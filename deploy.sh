@@ -4,7 +4,7 @@
 
 #bh4tdv.nrlptt.com
 
-hostlist='www.bi3spp.cn m.nrlptt.com  ba1gm.nrlptt.com  nrlptt.bd4vki.xyz bd4vki.nrlptt.com  www.bg1vif.com  bh1osw.nrlptt.com  js.nrlptt.com nrl.bd4two.site yz.hamuv.com   ham.73ham.com ah.nrlptt.com  182.92.158.141  usa.nrlptt.com '
+hostlist='www.bi3spp.cn m.nrlptt.com  ba1gm.nrlptt.com  www.bg1vif.com  bh1osw.nrlptt.com  js.nrlptt.com nrl.bd4two.site yz.hamuv.com  '
 
 #hostlist='bh1osw.nrlptt.com'
 
@@ -18,7 +18,7 @@ hostlist='www.bi3spp.cn m.nrlptt.com  ba1gm.nrlptt.com  nrlptt.bd4vki.xyz bd4vki
 
 #hostlist='js.nrlptt.com ah.nrlptt.com nrl.bd4two.site yz.hamuv.com'
 
-#hostlist='usa.nrlptt.com'
+hostlist='js.nrlptt.com'
 
 #hostlist='yz.hamuv.com'
 
@@ -28,11 +28,11 @@ hostlist='www.bi3spp.cn m.nrlptt.com  ba1gm.nrlptt.com  nrlptt.bd4vki.xyz bd4vki
 
 #hostlist='ba1gm.nrlptt.com'
 
-hostlist='js.nrlptt.com m.nrlptt.com'
+hostlist='js.nrlptt.com'
 
 #hostlist='ah.nrlptt.com'
 
-hostlist='www.bg1vif.com'
+#hostlist='www.bg1vif.com'
 
 #hostlist='bh4tdv.nrlptt.com'
 

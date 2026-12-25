@@ -203,7 +203,10 @@ func (j *jsonapi) httpUpdateGroup(w http.ResponseWriter, req *http.Request) {
 		stb.Password = pw.Password
 	}
 
-	updatePublicGroup(stb)
+	if err := updatePublicGroup(stb); err != nil {
+		w.Write(ResOpErr)
+		return
+	}
 
 	addOperatorLog(stb.String(), "修改公共群组信息成功", u)
 
@@ -289,9 +292,14 @@ func (j *jsonapi) httpDeleteGroup(w http.ResponseWriter, req *http.Request) {
 	}
 
 	if stb.ID < 1000 {
+		w.Write([]byte(`{"code":20000,"data":{"isok":1,"message":"内置公共房间不可删除"}}`))
+		return
 	}
 
-	deletePublicGroup(stb)
+	if err := deletePublicGroup(stb); err != nil {
+		w.Write(ResOpErr)
+		return
+	}
 	addOperatorLog(stb.String(), "公共群组删除成功", u)
 
 	w.Write(ResOK)

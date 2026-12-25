@@ -55,20 +55,19 @@ func (p *Server) Start() error {
 
 	if dev, ok := getDevByCallsignSSID(p.OwerCallsign + "-200"); ok {
 
-		if dev.ISOnline {
+		if dev.hasUDPSocket() {
 			log.Println("device Already started:", p.OwerCallsign, 200)
 			return nil
 		}
 
-		dev.udpSocket = globelconn
 		dev.setUDPAddr(addr)
-
-		//dev.ISOnline = true
+		dev.stateMu.Lock()
 		dev.DevModel = 200
 		dev.SSID = 200
 		dev.Priority = 100
+		dev.stateMu.Unlock()
 
-		go dev.sendHeartbear()
+		dev.startHeartbeat(globelconn)
 
 		log.Println("start device", p.OwerCallsign, 200)
 
@@ -89,7 +88,6 @@ func (p *Server) Start() error {
 		dev = &deviceInfo{
 			Name:      p.IPAddr + ":" + p.UDPPort,
 			CallSign:  p.OwerCallsign,
-			udpSocket: globelconn,
 			SSID:      200,
 			Priority:  100,
 			DevModel:  200,
@@ -112,10 +110,8 @@ func (p *Server) Start() error {
 			return fmt.Errorf("get device error")
 		}
 
-		dev.udpSocket = globelconn
 		dev.setUDPAddr(addr)
-		dev.DevModel = 200
-		//dev.ISOnline = true
+		dev.setDevModel(200)
 
 		setDevByCallsignSSID(p.OwerCallsign+"-200", dev)
 
@@ -125,9 +121,7 @@ func (p *Server) Start() error {
 
 		}
 
-		// ServerMap[dev.CallSign] = dev
-
-		go dev.sendHeartbear()
+		dev.startHeartbeat(globelconn)
 
 	}
 
@@ -139,7 +133,7 @@ func (p *Server) Stop() {
 
 	if dev, ok := getDevByCallsignSSID(p.OwerCallsign + "-200"); ok {
 
-		dev.udpSocket = nil
+		dev.stopHeartbeat()
 
 		//dev.ISOnline = false
 		// dev.udpAddr = nil
@@ -217,6 +211,7 @@ func queryServers() (serverlist []*Server) {
 			&pg.UpdateTime)
 		if err != nil {
 			log.Println("query  server rows err:", err)
+			continue
 		}
 
 		// if pg.Status == 1 {
@@ -285,7 +280,7 @@ func GetServer(id int) (server *Server) {
 		if err == sql.ErrNoRows {
 			log.Printf("No record found with ID %d", id)
 		} else {
-			log.Fatalf("Failed to query device: %v", err)
+			log.Printf("Failed to query server %d: %v", id, err)
 		}
 		return
 	}
@@ -405,6 +400,11 @@ func updateServer(s *Server) error {
 }
 
 func deleteServer(s *Server) error {
+	if existing := GetServer(s.ID); existing != nil {
+		existing.Stop()
+	} else if s.OwerCallsign != "" {
+		s.Stop()
+	}
 
 	_, err := db.Exec(`delete from servers  where id=?`, s.ID)
 	if err != nil {

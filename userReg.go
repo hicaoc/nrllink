@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -277,24 +278,13 @@ func (j *jsonapi) httpRegister(w http.ResponseWriter, r *http.Request) {
 	// 创建上传目录（按年月分割）
 	currentMonth := time.Now().Format("2006-01")
 	uploadDir := filepath.Join(conf.System.LicensePath, currentMonth)
-	if err := os.MkdirAll(uploadDir, os.ModePerm); err != nil {
+	if err := os.MkdirAll(uploadDir, 0o750); err != nil {
 		w.Write(ResOpErr)
 		return
 	}
 
 	// 保存文件路径
 	var licensePath string
-
-	// // 处理上传的操作证文件
-	// opCertFile, opCertHeader, err := r.FormFile("certificate")
-	// if err == nil {
-	// 	defer opCertFile.Close()
-	// 	opCertPath = filepath.Join(uploadDir, callsign+"_certificate"+filepath.Ext(opCertHeader.Filename))
-	// 	if err := saveFile(opCertFile, opCertPath); err != nil {
-	// 		w.Write(ResOpErr)
-	// 		return
-	// 	}
-	// }
 
 	// 处理上传的电台执照文件
 	licenseFile, licenseHeader, err := r.FormFile("license")
@@ -308,15 +298,36 @@ func (j *jsonapi) httpRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer licenseFile.Close()
-	licensePath = filepath.Join(uploadDir, callsign+"_license"+filepath.Ext(licenseHeader.Filename))
-	if err := saveFile(licenseFile, licensePath); err != nil {
+
+	ext := strings.ToLower(filepath.Ext(licenseHeader.Filename))
+	switch ext {
+	case ".jpg", ".jpeg", ".png", ".webp", ".gif":
+	default:
+		writeJSONResponse(w, &Response{20001, "仅支持上传 jpg/jpeg/png/webp/gif 格式的证件图片", nil})
+		return
+	}
+	head := make([]byte, 512)
+	nHead, readErr := io.ReadFull(licenseFile, head)
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		log.Println("read register license header failed:", readErr)
+		writeJSONResponse(w, &Response{20001, "证件图片读取失败，请重新选择后再试", nil})
+		return
+	}
+	head = head[:nHead]
+	mimeType := http.DetectContentType(head)
+	switch mimeType {
+	case "image/jpeg", "image/png", "image/webp", "image/gif":
+	default:
+		writeJSONResponse(w, &Response{20001, "证件文件内容不是有效的图片格式", nil})
+		return
+	}
+
+	licensePath = filepath.Join(uploadDir, callsign+"_license"+ext)
+	if err := saveFile(io.MultiReader(bytes.NewReader(head), licenseFile), licensePath); err != nil {
 		log.Println("save register license file failed:", err)
 		writeJSONResponse(w, &Response{20001, "证件图片保存失败，请稍后重试", nil})
 		return
 	}
-
-	//fmt.Println("opCertPath:", opCertPath)
-	fmt.Println("licensePath:", licensePath)
 
 	reguser := &reguser{
 		CallSign:    callsign,
@@ -337,6 +348,7 @@ func (j *jsonapi) httpRegister(w http.ResponseWriter, r *http.Request) {
 	err = createRegUser(reguser)
 
 	if err != nil {
+		_ = os.Remove(licensePath)
 		log.Println("add reg user failed  , ", err)
 		if strings.Contains(err.Error(), "UNIQUE constraint failed: registers.callsign") {
 			writeJSONResponse(w, &Response{20001, "该呼号已提交注册申请，请勿重复提交", nil})

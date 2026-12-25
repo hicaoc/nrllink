@@ -3,14 +3,33 @@ package main
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 )
 
 type Aprs struct {
+	mu        sync.Mutex
 	Status    string
 	Timer     *time.Ticker
 	tcpClient *TCPClient
 	errorChan chan error
+	stopWatch chan struct{}
+}
+
+func (a *Aprs) setStatus(status string) {
+	a.mu.Lock()
+	a.Status = status
+	a.mu.Unlock()
+}
+
+func (a *Aprs) notifyErr(err error) {
+	if err == nil || a.errorChan == nil {
+		return
+	}
+	select {
+	case a.errorChan <- err:
+	default:
+	}
 }
 
 func NewAPRS() *Aprs {
@@ -26,19 +45,26 @@ func (a *Aprs) OnLoad() {
 	a.errorChan = make(chan error, 1)
 
 	for {
-
+		a.errorChan = make(chan error, 1)
 		a.tcpClient = NewTCPClient(conf.APRS.APRSServerHost, conf.APRS.APRSServerPort, a.handleTcpMessage)
+		a.tcpClient.onError = a.notifyErr
 		a.tcpClient.Connect()
 
-		a.Login()
+		if err := a.Login(); err != nil {
+			a.tcpClient.Close()
+			fmt.Printf("APRS 登录失败，重新建立连接: %v\n", err)
+			time.Sleep(time.Second * 5)
+			continue
+		}
 
 		time.Sleep(time.Second * 5)
 
-		// 重新启动 ticker
+		// 启动位置上报协程（每次重连前确保旧 ticker 已停止）
 		a.startLocationWatch()
 
 		err := <-a.errorChan
 
+		a.stopLocationWatch()
 		a.tcpClient.Close()
 
 		time.Sleep(time.Second * 5)
@@ -48,47 +74,87 @@ func (a *Aprs) OnLoad() {
 
 }
 
-func (a *Aprs) OnUnload() {
-	// 清除定时器
+func (a *Aprs) stopLocationWatch() {
+	a.mu.Lock()
 	if a.Timer != nil {
 		a.Timer.Stop()
+		a.Timer = nil
 	}
-	// 关闭TCP连接
+	if a.stopWatch != nil {
+		close(a.stopWatch)
+		a.stopWatch = nil
+	}
+	a.mu.Unlock()
+}
+
+func (a *Aprs) OnUnload() {
+	a.stopLocationWatch()
 	if a.tcpClient != nil {
 		a.tcpClient.Close()
 	}
 }
 
 func (a *Aprs) startLocationWatch() {
-	// 模拟获取位置信息
-	// 在实际应用中，这里应该使用适当的位置服务API
+	a.stopLocationWatch()
 
-	a.sendAprsPosition()
+	ticker := time.NewTicker(10 * time.Minute)
+	stop := make(chan struct{})
+	a.mu.Lock()
+	a.Timer = ticker
+	a.stopWatch = stop
+	a.mu.Unlock()
 
-	time.Sleep(time.Minute)
-
-	a.sendAprsPosition()
-
-	time.Sleep(5 * time.Minute)
-
-	a.sendAprsPosition()
-
-	// 启动定时发送（每分钟一次）
-	a.Timer = time.NewTicker(10 * time.Minute)
 	go func() {
-		for range a.Timer.C {
-			err := a.sendAprsPosition()
-			if err != nil {
-				a.errorChan <- fmt.Errorf("发送APRS位置失败: %v", err)
-				fmt.Printf("发送APRS位置失败: %v\n", err)
-				return // ✅ 主动退出 goroutine
+		defer ticker.Stop()
+
+		if err := a.sendAprsPosition(); err != nil {
+			a.notifyErr(fmt.Errorf("发送APRS位置失败: %v", err))
+			return
+		}
+
+		wait := func(d time.Duration) bool {
+			t := time.NewTimer(d)
+			defer t.Stop()
+			select {
+			case <-stop:
+				return false
+			case <-t.C:
+				return true
+			}
+		}
+
+		if !wait(time.Minute) {
+			return
+		}
+		if err := a.sendAprsPosition(); err != nil {
+			a.notifyErr(fmt.Errorf("发送APRS位置失败: %v", err))
+			return
+		}
+		if !wait(5 * time.Minute) {
+			return
+		}
+		if err := a.sendAprsPosition(); err != nil {
+			a.notifyErr(fmt.Errorf("发送APRS位置失败: %v", err))
+			return
+		}
+
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				if err := a.sendAprsPosition(); err != nil {
+					a.notifyErr(fmt.Errorf("发送APRS位置失败: %v", err))
+					fmt.Printf("发送APRS位置失败: %v\n", err)
+					return
+				}
 			}
 		}
 	}()
 
 }
 
-func (a *Aprs) Login() {
+func (a *Aprs) Login() error {
 
 	//认证
 	passcode := conf.APRS.Passcode
@@ -97,19 +163,13 @@ func (a *Aprs) Login() {
 		passcode = GenerateAPRSPasscode(conf.APRS.CallSign)
 	}
 
-	for {
-		err := a.tcpClient.Send(fmt.Sprintf("user %s pass %d vers NRL 1.0\n", conf.APRS.CallSign, passcode))
-
-		if err != nil {
-			fmt.Printf("APRS:认证失败: %v\n", err)
-			time.Sleep(time.Second * 10)
-			continue
-		} else {
-			fmt.Println("APRS:认证成功")
-			return
-		}
-
+	err := a.tcpClient.Send(fmt.Sprintf("user %s pass %d vers NRL 1.0\n", conf.APRS.CallSign, passcode))
+	if err != nil {
+		fmt.Printf("APRS:认证失败: %v\n", err)
+		return err
 	}
+	fmt.Println("APRS:认证成功")
+	return nil
 
 }
 
@@ -121,29 +181,25 @@ func (a *Aprs) sendAprsPosition() error {
 
 	// 发送数据
 	err := a.tcpClient.Send(aprsPacket)
-	//fmt.Printf("APRS:发送APRS位置: %s", aprsPacket)
 
 	if err != nil {
 		fmt.Printf("APRS:发送APRS位置失败: %v\n", err)
-		a.Status = "发送失败"
+		a.setStatus("发送失败")
 		return err
-	} else {
-		a.Status = "位置已发送"
 	}
+	a.setStatus("位置已发送")
 
 	aprsPacket2 := a.formatAprsPackettwo(conf.SystemInfo.PlatformName, conf.APRS.CallSign, conf.APRS.SSID,
 		getOnlineDevNumberStat(), countDevCallsignSSID())
 
 	err = a.tcpClient.Send(aprsPacket2)
-	//fmt.Printf("APRS:发送附加信息: %s", aprsPacket2)
 
 	if err != nil {
 		fmt.Printf("APRS:发送附加信息失败: %v\n", err)
-		a.Status = "发送失败"
+		a.setStatus("发送失败")
 		return err
-	} else {
-		a.Status = "位置已发送"
 	}
+	a.setStatus("位置已发送")
 	return nil
 
 }
@@ -166,12 +222,11 @@ func (a *Aprs) formatAprsPackettwo(name, callSign, ssid string, onlineNumber, to
 }
 
 func (a *Aprs) handleTcpMessage(message []byte) {
-	//fmt.Printf("APRS:收到TCP消息: %s\n", bytes.TrimSpace(message))
-	a.Status = "收到服务器响应"
+	a.setStatus("收到服务器响应")
 
 	// 2秒后清除状态
 	time.AfterFunc(2*time.Second, func() {
-		a.Status = ""
+		a.setStatus("")
 	})
 }
 
@@ -195,7 +250,10 @@ func (a *Aprs) decToAprs(dec float64, isLat bool) string {
 	deg := int(dec)
 	min := (dec - float64(deg)) * 60
 
-	return fmt.Sprintf("%02d%05.2f%s", deg, min, dir)
+	if isLat {
+		return fmt.Sprintf("%02d%05.2f%s", deg, min, dir)
+	}
+	return fmt.Sprintf("%03d%05.2f%s", deg, min, dir)
 }
 
 func abs(x float64) float64 {

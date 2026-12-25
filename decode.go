@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"time"
 )
@@ -22,6 +23,7 @@ type NRL21packet struct {
 	timeStamp  time.Time
 	UDPAddrStr string
 	UDPAddr    *net.UDPAddr //报文来源UDP地址和端口
+	LocalIP    netip.Addr   //报文到达服务器的本机目标IP（多IP服务器原路回复用）
 	Version    string       //协议标识 “NRL2” 每个报文都以 NRL2 4个字节开头
 	Length     uint16       //上层数据长度
 	DMRID      uint32       //设备唯一标识 长度3字节
@@ -224,6 +226,9 @@ func NRL21SetDevDMRID(dmrid uint32, packet []byte) {
 }
 
 func NRL21replace200and255dev(callsign string, ssid, packetType, DevModel uint8, originalCallsign string, originaSSID uint8, originalIP net.IP, dmrid uint32, data []byte) (packet []byte) {
+	if len(data) < 48 {
+		return append([]byte(nil), data...)
+	}
 
 	packet = make([]byte, len(data))
 
@@ -253,7 +258,8 @@ func NRL21replace200and255dev(callsign string, ssid, packetType, DevModel uint8,
 	// 写入原始SSID
 	packet[38] = originaSSID
 
-	// 写入 IP 地址
+	// 写入 IP 地址（先清零 4 字节，避免 IPv6 或 nil IP 残留旧字节）
+	clear(packet[39:43])
 	copy(packet[39:43], originalIP)
 
 	return packet

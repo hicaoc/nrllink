@@ -109,6 +109,14 @@ func (r *voiceEchoRecorder) finishRecording(generation uint64) {
 }
 
 func (r *voiceEchoRecorder) play() {
+	defer func() {
+		if rec := recover(); rec != nil {
+			log.Printf("voice echo playback panic recovered: %v", rec)
+			r.mu.Lock()
+			r.running = false
+			r.mu.Unlock()
+		}
+	}()
 	for {
 		r.mu.Lock()
 		// A new PTT transmission takes precedence over an old recording.
@@ -182,12 +190,20 @@ func queueDeviceVoiceEcho(gp *group, dev *deviceInfo, nrl *NRL21packet, packet [
 	if !voiceEchoRoomEnabled(gp) || dev == nil || nrl == nil {
 		return
 	}
-	addr := cloneUDPAddr(nrl.UDPAddr)
+	fallbackAddr := cloneUDPAddr(nrl.UDPAddr)
+	fallbackLocalIP := nrl.LocalIP
 	dev.voiceEcho.enqueue(packet, voiceEchoPacketDuration(nrl), func(recordedPacket []byte) bool {
-		if !voiceEchoPlaybackAllowed(gp, dev, addr) || globelconn == nil {
+		// 优先读取设备当前最新地址，兼容录音期间设备 NAT 端口变化
+		targetAddr, _, localIP, oob := dev.getUDPEndpoint()
+		if targetAddr == nil {
+			targetAddr = fallbackAddr
+			localIP = fallbackLocalIP
+			oob = nil
+		}
+		if !voiceEchoPlaybackAllowed(gp, dev, targetAddr) || globelconn == nil {
 			return false
 		}
-		if _, err := globelconn.WriteToUDP(recordedPacket, addr); err != nil {
+		if _, err := writeUDPPacketWithOOB(globelconn, recordedPacket, targetAddr, localIP, oob); err != nil {
 			log.Printf("voice echo playback failed for %s-%d: %v", dev.CallSign, dev.SSID, err)
 			return false
 		}

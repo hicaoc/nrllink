@@ -5,6 +5,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strings"
 )
 
 // var CanSpeekerDev = &connPoll{}
@@ -64,19 +65,21 @@ func (j *jsonapi) httpUpdaterelay(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	if !checkrole(u, []string{"admin"}) && u.CallSign != stb.OwerCallsign {
-		w.Write([]byte(`{"code":20000,"data":{"message":"当前用户没有权限设置此参数"}}`))
+	existing, err := getRelayByID(stb.ID)
+	if err != nil {
+		w.Write([]byte(`{"code":20000,"data":{"message":"频点不存在"}}`))
 		return
-
 	}
 
-	// if checkrole(stb, []string{"admin"}) {
-	// 	w.Write([]byte("{"code":20000,"data":{"message":"内置账号，无法修改"}}"))
-	// 	return
-	// }
+	if !checkrole(u, []string{"admin"}) && !strings.EqualFold(u.CallSign, existing.OwerCallsign) {
+		w.Write([]byte(`{"code":20000,"data":{"message":"当前用户没有权限设置此参数"}}`))
+		return
+	}
 
-	//stb.Area = u.Area
-	updaterelay(stb)
+	if err := updaterelay(stb); err != nil {
+		w.Write([]byte(`{"code":20000,"data":{"message":"修改频点失败"}}`))
+		return
+	}
 
 	addOperatorLog(stb.String(), "修改频点成功", u)
 
@@ -147,7 +150,10 @@ func (j *jsonapi) httpDeleterelay(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	deleterelay(stb)
+	if err := deleterelay(stb); err != nil {
+		w.Write([]byte(`{"code":20000,"data":{"isok":1,"message":"频点删除失败"}}`))
+		return
+	}
 	addOperatorLog(stb.String(), "频点删除成功", u)
 
 	w.Write([]byte(`{"code":20000,"data":{"isok":0,"message":"频点删除成功"}}`))

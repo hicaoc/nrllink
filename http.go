@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -8,11 +10,23 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/gorilla/mux"
 	jsoniter "github.com/json-iterator/go"
 
 	"golang.org/x/net/websocket"
+)
+
+const (
+	defaultMaxRequestBodyBytes = 2 << 20 // 2 MiB，防止未认证接口超大 Body 触发 OOM
+	maxQueryPageLimit          = 500
+	maxQueryPageNumber         = 100000
+)
+
+var (
+	httpSrvMu sync.Mutex
+	httpSrv   *http.Server
 )
 
 var jsonextra = jsoniter.ConfigCompatibleWithStandardLibrary
@@ -299,27 +313,48 @@ func (j *jsonapi) msghttp() {
 
 	http.Handle("/", http.FileServer(http.Dir(conf.Web.Path)))
 
-	if conf.Web.SSLCrt != "" && conf.Web.SSLKey != "" {
-
-		err := http.ListenAndServeTLS(":"+conf.Web.Port, conf.Web.SSLCrt, conf.Web.SSLKey, nil)
-		if err != nil {
-			log.Println("http server start err :", err)
+	// 统一请求体上限保护（上传与 WebSocket 路由除外），防止大包 OOM DoS
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil && r.URL.Path != "/user/reg/create" && r.URL.Path != "/ws/calls" {
+			r.Body = http.MaxBytesReader(w, r.Body, defaultMaxRequestBodyBytes)
 		}
+		http.DefaultServeMux.ServeHTTP(w, r)
+	})
 
-	} else {
-
-		err := http.ListenAndServe(":"+conf.Web.Port, nil)
-
-		if err != nil {
-			log.Println("http server start err :", err)
-		}
-
-		//err := http.ListenAndServeTLS(":"+conf.wwwport, "server.crt", "server.key", nil)
-
+	srv := &http.Server{
+		Addr:              ":" + conf.Web.Port,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
+	httpSrvMu.Lock()
+	httpSrv = srv
+	httpSrvMu.Unlock()
 
 	log.Println("http server on port ", conf.Web.Port)
 
+	var err error
+	if conf.Web.SSLCrt != "" && conf.Web.SSLKey != "" {
+		err = srv.ListenAndServeTLS(conf.Web.SSLCrt, conf.Web.SSLKey)
+	} else {
+		err = srv.ListenAndServe()
+	}
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Println("http server start err :", err)
+	}
+
+}
+
+func shutdownHTTPServer(ctx context.Context) {
+	httpSrvMu.Lock()
+	srv := httpSrv
+	httpSrvMu.Unlock()
+	if srv != nil {
+		if err := srv.Shutdown(ctx); err != nil {
+			log.Println("http server shutdown err:", err)
+		}
+	}
 }
 
 type query struct {
@@ -362,8 +397,17 @@ type query struct {
 	Status        string   `json:"status"`
 	NotStatus     string   `json:"note_status"`
 	IsOnline      bool     `json:"isonline"`
-	IsDeleted     string   `json:"isdeleted"`
-	Path          string   `json:"path"`
+	IsDeleted       string `json:"isdeleted"`
+	Path            string `json:"path"`
+	hidePhoneFilter bool
+}
+
+// escapeLikePattern 转义 SQL LIKE 模式中的通配符 %、_ 与转义符 \。
+func escapeLikePattern(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `%`, `\%`)
+	s = strings.ReplaceAll(s, `_`, `\_`)
+	return s
 }
 
 // queryToWhere 把查询条件转换为参数化 WHERE 子句。
@@ -425,7 +469,7 @@ func queryToWhere(subquery string, q query) (string, []any, string, string) {
 	}
 
 	if q.Role != "" {
-		addCond(subquery+"roles like ?", "%"+q.Role+"%")
+		addCond(subquery+"roles like ? ESCAPE '\\'", "%"+escapeLikePattern(q.Role)+"%")
 	}
 
 	if q.Date != "" {
@@ -459,32 +503,36 @@ func queryToWhere(subquery string, q query) (string, []any, string, string) {
 	}
 
 	if q.Name != "" {
-		addCond("(name like ?)", "%"+q.Name+"%")
+		addCond("(name like ? ESCAPE '\\')", "%"+escapeLikePattern(q.Name)+"%")
 	}
 
 	if q.CountryName != "" {
-		addCond("(country_name like ?)", "%"+q.CountryName+"%")
+		addCond("(country_name like ? ESCAPE '\\')", "%"+escapeLikePattern(q.CountryName)+"%")
 	}
 
 	if q.RegionName != "" {
-		addCond("(region_name like ?)", "%"+q.RegionName+"%")
+		addCond("(region_name like ? ESCAPE '\\')", "%"+escapeLikePattern(q.RegionName)+"%")
 	}
 
 	if q.ISPDomain != "" {
-		addCond("(isp_domain like ?)", "%"+q.ISPDomain+"%")
+		addCond("(isp_domain like ? ESCAPE '\\')", "%"+escapeLikePattern(q.ISPDomain)+"%")
 	}
 
 	if q.IP != "" {
-		addCond("(cidrip like ?)", "%"+q.IP+"%")
+		addCond("(cidrip like ? ESCAPE '\\')", "%"+escapeLikePattern(q.IP)+"%")
 	}
 
 	if q.NamePhone != "" {
-		addCond("("+subquery+"name like ? or "+subquery+"phone like ?)",
-			"%"+q.NamePhone+"%", "%"+q.NamePhone+"%")
+		pat := "%" + escapeLikePattern(q.NamePhone) + "%"
+		if q.hidePhoneFilter {
+			addCond("("+subquery+"name like ? ESCAPE '\\' or "+subquery+"callsign like ? ESCAPE '\\')", pat, pat)
+		} else {
+			addCond("("+subquery+"name like ? ESCAPE '\\' or "+subquery+"phone like ? ESCAPE '\\')", pat, pat)
+		}
 	}
 
 	if q.EventType != "" {
-		addCond("("+subquery+"event_type like ?)", "%"+q.EventType+"%")
+		addCond("("+subquery+"event_type like ? ESCAPE '\\')", "%"+escapeLikePattern(q.EventType)+"%")
 	}
 
 	if q.Schname != "" {
@@ -498,8 +546,16 @@ func queryToWhere(subquery string, q query) (string, []any, string, string) {
 
 	var p string
 	if q.Limit > 0 && q.Page > 0 {
-
-		p = fmt.Sprintf(" Limit %v offset %v", q.Limit, (q.Page-1)*q.Limit)
+		limit := q.Limit
+		if limit > maxQueryPageLimit {
+			limit = maxQueryPageLimit
+		}
+		page := q.Page
+		if page > maxQueryPageNumber {
+			page = maxQueryPageNumber
+		}
+		offset := int64(page-1) * int64(limit)
+		p = fmt.Sprintf(" Limit %d offset %d", limit, offset)
 	}
 
 	var sort string

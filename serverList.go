@@ -72,8 +72,9 @@ func startPlatformServerSync() {
 	for range reportTicker.C {
 		if err := reportCurrentServerStatus(); err != nil {
 			log.Println("platform-servers: report failed:", err)
-		} else if err := syncPlatformServerList(); err != nil {
-			log.Println("platform-servers: sync list after report failed:", err)
+		}
+		if err := syncPlatformServerList(); err != nil {
+			log.Println("platform-servers: sync list failed:", err)
 		}
 	}
 }
@@ -138,7 +139,7 @@ func syncPlatformServerList() error {
 		return &requestError{StatusCode: resp.StatusCode, Body: string(respBody)}
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return err
 	}
@@ -148,6 +149,14 @@ func syncPlatformServerList() error {
 		return err
 	}
 
+	selfHost := strings.TrimSpace(conf.APRS.SelfAddress)
+	selfPort := strings.TrimSpace(conf.APRS.SelfPort)
+	var selfAddr *net.UDPAddr
+	if selfHost != "" && selfPort != "" {
+		selfAddr, _ = net.ResolveUDPAddr("udp", net.JoinHostPort(selfHost, selfPort))
+	}
+
+	seen := make(map[string]struct{}, len(list))
 	for i := range list {
 		host := strings.TrimSpace(list[i].Host)
 		port := strings.TrimSpace(list[i].Port)
@@ -164,10 +173,24 @@ func syncPlatformServerList() error {
 			list[i].udpAddr = nil
 			continue
 		}
-		if host == conf.APRS.SelfAddress {
+		// 过滤本机回环/私网/链路本地/多播地址以及本机自身，防止 999 转发形成自环或内网跳板
+		if targetAddr.IP == nil || targetAddr.IP.IsLoopback() || targetAddr.IP.IsPrivate() ||
+			targetAddr.IP.IsLinkLocalUnicast() || targetAddr.IP.IsLinkLocalMulticast() ||
+			targetAddr.IP.IsMulticast() || targetAddr.IP.IsUnspecified() {
 			list[i].udpAddr = nil
 			continue
 		}
+		if strings.EqualFold(host, selfHost) ||
+			(selfAddr != nil && selfAddr.IP != nil && targetAddr.IP.Equal(selfAddr.IP) && targetAddr.Port == selfAddr.Port) {
+			list[i].udpAddr = nil
+			continue
+		}
+		key := targetAddr.String()
+		if _, dup := seen[key]; dup {
+			list[i].udpAddr = nil
+			continue
+		}
+		seen[key] = struct{}{}
 		list[i].udpAddr = targetAddr
 	}
 

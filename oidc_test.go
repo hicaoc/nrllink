@@ -93,6 +93,10 @@ func TestVerifyLongToken(t *testing.T) {
 }
 
 func TestGenerateAndValidateOIDCVirtualToken(t *testing.T) {
+	oldTokenKey := TokenKey
+	TokenKey = []byte("oidc-virtual-token-test-signing-key-32bytes")
+	t.Cleanup(func() { TokenKey = oldTokenKey })
+
 	token, err := GenerateOIDCToken("BG1ABC", "Test User", []string{"ham"}, "460001", "AB12")
 	if err != nil {
 		t.Fatal(err)
@@ -114,5 +118,71 @@ func TestGenerateAndValidateOIDCVirtualToken(t *testing.T) {
 	}
 	if u.DMRID != "460001" || u.MDCID != "AB12" {
 		t.Fatalf("virtual user lost radio ids: %+v", u)
+	}
+}
+
+func TestHttpOIDCConfigExposesTokenLoginAndIssuer(t *testing.T) {
+	oldConf := conf.OIDC
+	oldDisableRegister := conf.System.DisableRegister
+	t.Cleanup(func() {
+		conf.OIDC = oldConf
+		conf.System.DisableRegister = oldDisableRegister
+	})
+
+	query := func() map[string]any {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/user/oidc/config", nil)
+		(&jsonapi{}).httpOIDCConfig(rec, req)
+		var resp struct {
+			Code int            `json:"code"`
+			Data map[string]any `json:"data"`
+		}
+		if err := jsonextra.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal response: %v (%s)", err, rec.Body.String())
+		}
+		if resp.Code != 20000 {
+			t.Fatalf("code = %d, want 20000", resp.Code)
+		}
+		return resp.Data
+	}
+
+	// Both OIDC and token_login enabled, along with disable_register
+	conf.OIDC.Enabled = true
+	conf.OIDC.TokenLogin = true
+	conf.OIDC.Issuer = "https://www.hamptt.com/"
+	conf.OIDC.ClientID = "nrl"
+	conf.OIDC.ClientSecret = "secret"
+	conf.OIDC.RedirectURL = "https://nrl.example/user/oidc/callback"
+	conf.OIDC.ButtonName = "HAM ID"
+	conf.System.DisableRegister = true
+	data := query()
+	if data["enabled"] != true || data["token_login"] != true || data["issuer"] != "https://www.hamptt.com" || data["button_name"] != "HAM ID" || data["disable_register"] != true {
+		t.Fatalf("unexpected enabled config: %+v", data)
+	}
+
+	// Token login requires client_secret; missing secret disables token_login while OIDC can remain enabled
+	conf.OIDC.ClientSecret = ""
+	conf.System.DisableRegister = false
+	data = query()
+	if data["enabled"] != true || data["token_login"] != false || data["issuer"] != "https://www.hamptt.com" || data["disable_register"] != false {
+		t.Fatalf("missing client_secret should disable token_login: %+v", data)
+	}
+
+	// Token-only mode (no redirect_url) keeps enabled=false, token_login=true, and exposes issuer
+	conf.OIDC.ClientSecret = "secret"
+	conf.OIDC.RedirectURL = ""
+	data = query()
+	if data["enabled"] != false || data["token_login"] != true || data["issuer"] != "https://www.hamptt.com" {
+		t.Fatalf("token-only config mismatch: %+v", data)
+	}
+
+	// Disabled completely: neither enabled nor token_login, issuer omitted
+	conf.OIDC.Enabled = false
+	data = query()
+	if data["enabled"] != false || data["token_login"] != false {
+		t.Fatalf("disabled config mismatch: %+v", data)
+	}
+	if _, hasIssuer := data["issuer"]; hasIssuer {
+		t.Fatalf("disabled config should not expose issuer: %+v", data)
 	}
 }

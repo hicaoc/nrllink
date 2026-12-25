@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"log"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strconv"
@@ -117,8 +118,93 @@ type group struct {
 	TotalDevNumber  int `json:"total_dev_number"`
 	Recorder        int `json:"recored"`
 	Timer           *time.Timer
+	metaMu          sync.RWMutex
+	mixMu           sync.Mutex
 	ticker          *time.Ticker
 	mixStop         chan struct{}
+}
+
+func (p *group) snapshotMeta() (name string, gtype int, online int, total int) {
+	p.metaMu.RLock()
+	name = p.Name
+	gtype = p.Type
+	online = p.OnlineDevNumber
+	total = p.TotalDevNumber
+	p.metaMu.RUnlock()
+	return
+}
+
+func (p *group) getType() int {
+	p.metaMu.RLock()
+	t := p.Type
+	p.metaMu.RUnlock()
+	return t
+}
+
+func (p *group) getDevCounts() (online int, total int) {
+	p.metaMu.RLock()
+	online = p.OnlineDevNumber
+	total = p.TotalDevNumber
+	p.metaMu.RUnlock()
+	return
+}
+
+func (p *group) setDevCounts(online, total int) {
+	p.metaMu.Lock()
+	p.OnlineDevNumber = online
+	p.TotalDevNumber = total
+	p.metaMu.Unlock()
+}
+
+func (p *group) getAllowCALLSSIDList() []string {
+	p.metaMu.RLock()
+	list := append([]string(nil), p.AllowCALLSSIDList...)
+	p.metaMu.RUnlock()
+	return list
+}
+
+// MarshalJSON 读取受 metaMu 保护的元数据快照再序列化，消除 HTTP 列表与后台巡检/改组的 Data Race。
+func (p *group) MarshalJSON() ([]byte, error) {
+	if p == nil {
+		return []byte("null"), nil
+	}
+	type groupJSON struct {
+		ID                int         `json:"id"`
+		Name              string      `json:"name"`
+		Type              int         `json:"type"`
+		AllowCALLSSIDList []string    `json:"allow_callsign_ssid"`
+		AllowCALLSSID     string      `json:"AllowCALLSSID"`
+		DevList           []int       `json:"devlist"`
+		OwerID            int         `json:"ower_id"`
+		OwerCallsign      string      `json:"callsign"`
+		CreateTime        string      `json:"create_time"`
+		UpdateTime        string      `json:"update_time"`
+		Note              string      `json:"note"`
+		OnlineDevNumber   int         `json:"online_dev_number"`
+		TotalDevNumber    int         `json:"total_dev_number"`
+		Recorder          int         `json:"recored"`
+		Timer             *time.Timer `json:"Timer"`
+	}
+	p.metaMu.RLock()
+	snap := groupJSON{
+		ID:                p.ID,
+		Name:              p.Name,
+		Type:              p.Type,
+		AllowCALLSSIDList: append([]string(nil), p.AllowCALLSSIDList...),
+		AllowCALLSSID:     p.AllowCALLSSID,
+		DevList:           append([]int(nil), p.DevList...),
+		OwerID:            p.OwerID,
+		OwerCallsign:      p.OwerCallsign,
+		CreateTime:        p.CreateTime,
+		UpdateTime:        p.UpdateTime,
+		Note:              p.Note,
+		OnlineDevNumber:   p.OnlineDevNumber,
+		TotalDevNumber:    p.TotalDevNumber,
+		Recorder:          p.Recorder,
+		Timer:             p.Timer,
+	}
+	p.metaMu.RUnlock()
+	return jsonextra.Marshal(snap)
 }
 
 func (p *group) setDevice(id int, dev *deviceInfo) {
@@ -154,21 +240,26 @@ func (p *group) snapshotDevices() []*deviceInfo {
 }
 
 func (p *group) String() string {
-
-	return fmt.Sprintf("id:%v,name:%v,type:%v ", p.ID, p.Name, p.Type)
-
+	name, gtype, _, _ := p.snapshotMeta()
+	return fmt.Sprintf("id:%v,name:%v,type:%v ", p.ID, name, gtype)
 }
 
 func (p *group) startMixPCM() {
+	p.mixMu.Lock()
+	defer p.mixMu.Unlock()
 	if p.ticker != nil {
 		return
 	}
-	p.ticker = time.NewTicker(20000 * time.Microsecond)
-	p.mixStop = make(chan struct{})
-	go p.mixPCM()
+	ticker := time.NewTicker(20000 * time.Microsecond)
+	stop := make(chan struct{})
+	p.ticker = ticker
+	p.mixStop = stop
+	go p.mixPCM(ticker, stop)
 }
 
 func (p *group) stopMixPCM() {
+	p.mixMu.Lock()
+	defer p.mixMu.Unlock()
 	if p.ticker != nil {
 		p.ticker.Stop()
 		p.ticker = nil
@@ -179,9 +270,12 @@ func (p *group) stopMixPCM() {
 	}
 }
 
-func (p *group) mixPCM() {
-	ticker := p.ticker
-	stop := p.mixStop
+func (p *group) mixPCM(ticker *time.Ticker, stop chan struct{}) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("mixPCM panic recovered (group=%d): %v\n%s", p.ID, r, debug.Stack())
+		}
+	}()
 	if ticker == nil || stop == nil {
 		return
 	}
@@ -203,6 +297,7 @@ func (p *group) mixPCM() {
 		rawPCM []int16
 	}
 	speakers := make([]activeSpeaker, 0, 10)
+	speakerMap := make(map[*deviceInfo][]int16, 10)
 
 	for {
 		select {
@@ -211,7 +306,12 @@ func (p *group) mixPCM() {
 			return
 		}
 
+		if globelconn == nil {
+			continue
+		}
+
 		speakers = speakers[:0]
+		clear(speakerMap)
 		for i := range pcm {
 			pcm[i] = 0
 		}
@@ -221,18 +321,16 @@ func (p *group) mixPCM() {
 			continue
 		}
 
-		// 1. 收集发言者数据：从设备缓存取 160 个 PCM 样本，不足则跳过
+		// 1. 收集发言者数据：从设备缓存取 160 个 PCM 样本，不足则跳过（完全使用协程局部变量，不写共享字段）
 		for _, vv := range devConnList {
-			vv.speaking = false
-
 			vv.pcmMu.Lock()
 			if len(vv.pcmBuf) >= 160 {
 				frame := append([]int16(nil), vv.pcmBuf[:160]...)
 				n := copy(vv.pcmBuf, vv.pcmBuf[160:])
 				vv.pcmBuf = vv.pcmBuf[:n]
 				vv.pcmMu.Unlock()
-				vv.speaking = true
 				speakers = append(speakers, activeSpeaker{vv, frame})
+				speakerMap[vv] = frame
 			} else {
 				vv.pcmMu.Unlock()
 			}
@@ -253,19 +351,20 @@ func (p *group) mixPCM() {
 			})
 
 			for _, vv := range devConnList {
-				addr, _ := vv.getUDPAddr()
-				if addr == nil || vv.speaking {
+				addr, _, localIP, oob := vv.getUDPEndpoint()
+				if addr == nil || speakerMap[vv] != nil {
 					continue
 				}
-				globelconn.WriteToUDP(globalPacket, addr)
+				if (vv.getStatus()&2) == 2 || vv.getDevModel() == 255 {
+					continue
+				}
+				writeUDPPacketWithOOB(globelconn, globalPacket, addr, localIP, oob)
 			}
 		} else {
 			// --- 多人混音处理 ---
 			for _, s := range speakers {
 				for i, v := range s.rawPCM {
-					ori := int(v)
-					pcm[i] += ori
-					s.dev.pcmBuffer[i] = ori
+					pcm[i] += int(v)
 				}
 			}
 
@@ -295,29 +394,29 @@ func (p *group) mixPCM() {
 				copy(speakerB_Packet[48:], pcmToG711(speakers[0].rawPCM)) // B 听 A
 
 				for _, vv := range devConnList {
-					addr, _ := vv.getUDPAddr()
-					if addr == nil {
+					addr, _, localIP, oob := vv.getUDPEndpoint()
+					if addr == nil || (vv.getStatus()&2) == 2 || vv.getDevModel() == 255 {
 						continue
 					}
 					switch vv.CallSignSSID {
 					case speakers[0].dev.CallSignSSID:
-						globelconn.WriteToUDP(speakerPacket, addr)
+						writeUDPPacketWithOOB(globelconn, speakerPacket, addr, localIP, oob)
 					case speakers[1].dev.CallSignSSID:
-						globelconn.WriteToUDP(speakerB_Packet, addr)
+						writeUDPPacketWithOOB(globelconn, speakerB_Packet, addr, localIP, oob)
 					default:
-						globelconn.WriteToUDP(globalPacket, addr)
+						writeUDPPacketWithOOB(globelconn, globalPacket, addr, localIP, oob)
 					}
 				}
 			} else {
 				// --- 3人及以上标准混音 ---
 				for _, vv := range devConnList {
-					addr, _ := vv.getUDPAddr()
-					if addr == nil {
+					addr, _, localIP, oob := vv.getUDPEndpoint()
+					if addr == nil || (vv.getStatus()&2) == 2 || vv.getDevModel() == 255 {
 						continue
 					}
-					if vv.speaking {
+					if selfPCM, speaking := speakerMap[vv]; speaking {
 						for i, v := range pcm {
-							v -= vv.pcmBuffer[i]
+							v -= int(selfPCM[i])
 							if v > 32767 {
 								v = 32767
 							} else if v < -32768 {
@@ -326,9 +425,9 @@ func (p *group) mixPCM() {
 							newG711[i] = Linear2Alaw(int16(v))
 						}
 						copy(speakerPacket[48:], newG711)
-						globelconn.WriteToUDP(speakerPacket, addr)
+						writeUDPPacketWithOOB(globelconn, speakerPacket, addr, localIP, oob)
 					} else {
-						globelconn.WriteToUDP(globalPacket, addr)
+						writeUDPPacketWithOOB(globelconn, globalPacket, addr, localIP, oob)
 					}
 				}
 			}
@@ -436,6 +535,7 @@ func initPublicGroup() {
 			&pg.Note)
 		if err != nil {
 			log.Println("query  all public group rows err:", err)
+			continue
 		}
 		// IDs below 998 do not belong to public_groups; built-in rooms cannot
 		// be replaced by database rows.
@@ -600,7 +700,51 @@ func getGroup(name string) (pg *group) {
 
 }
 
+func getGroupByID(id int) *group {
+	var devlist string
+	pg := &group{}
+	row := db.QueryRow(`SELECT id,name,type,callsign,password,ower_id,allow_callsign_ssid,devlist,create_time,update_time,note FROM public_groups WHERE id=?`, id)
+	err := row.Scan(
+		&pg.ID,
+		&pg.Name,
+		&pg.Type,
+		&pg.OwerCallsign,
+		&pg.Password,
+		&pg.OwerID,
+		&pg.AllowCALLSSID,
+		&devlist,
+		&pg.CreateTime,
+		&pg.UpdateTime,
+		&pg.Note)
+	if err != nil {
+		log.Println("query public group by id err:", err, id)
+		return nil
+	}
+	if pg.AllowCALLSSID == "" {
+		pg.AllowCALLSSIDList = []string{}
+	} else {
+		pg.AllowCALLSSIDList = strings.Split(pg.AllowCALLSSID, ",")
+	}
+	pg.DevList = convertStr2IntArray(devlist)
+	return pg
+}
+
 func changeDevGroup(dev *deviceInfo, groupid int) (group string, err error) {
+	if dev == nil {
+		return "", fmt.Errorf("device is nil")
+	}
+	// 设备级串行锁，消除并发切组与幽灵成员竞态
+	dev.groupChangeMu.Lock()
+	defer dev.groupChangeMu.Unlock()
+
+	// 统一强制执行 200/255 互联设备与 999 全网通房间隔离规则
+	devModel := dev.getDevModel()
+	if (devModel == 255 || dev.SSID == 255) && groupid != 999 {
+		return "", fmt.Errorf("255 device must stay in group 999")
+	}
+	if devModel == 200 && groupid == 999 {
+		return "", fmt.Errorf("200 device cannot join group 999")
+	}
 
 	// 在移出原房间前验证目标，避免目标属于保留号段或不存在时改变设备状态。
 	if isPublicGroupID(groupid) {
@@ -608,7 +752,8 @@ func changeDevGroup(dev *deviceInfo, groupid int) (group string, err error) {
 		if !ok {
 			return "", fmt.Errorf("group not found")
 		}
-		if len(g.AllowCALLSSIDList) > 0 && !slices.Contains(g.AllowCALLSSIDList, dev.CallSignSSID) {
+		allowList := g.getAllowCALLSSIDList()
+		if len(allowList) > 0 && !slices.Contains(allowList, dev.CallSignSSID) {
 			return "", fmt.Errorf("group not allow this callsign")
 		}
 	} else if isPrivateGroupID(groupid) {
@@ -626,25 +771,18 @@ func changeDevGroup(dev *deviceInfo, groupid int) (group string, err error) {
 	devAddr, devAddrStr := dev.getUDPAddr()
 	oldGroupID := dev.getGroupID()
 
-	//从之前的组删除
+	// 先更新设备目标组号，避免在途旧房间心跳包继续把设备塞回旧 connPool
+	dev.setGroupID(groupid)
 
+	// 从之前的组删除（旧组已不存在时容错跳过，不再困死设备）
 	if isPublicGroupID(oldGroupID) {
-
 		if g, ok := getPublicGroup(oldGroupID); ok {
 			if devAddr != nil {
 				g.connPool.removeDevice(devAddrStr)
 			}
-
 			g.deleteDevice(dev.ID)
-
-		} else {
-
-			return "", fmt.Errorf("dev not in group ")
 		}
 	} else if isPrivateGroupID(oldGroupID) {
-
-		//私人房间
-
 		if user, okok := userlist.Load(dev.CallSign); okok {
 			if oldGroup, exists := user.(*userinfo).Groups[oldGroupID]; exists {
 				oldGroup.deleteDevice(dev.ID)
@@ -652,52 +790,38 @@ func changeDevGroup(dev *deviceInfo, groupid int) (group string, err error) {
 					oldGroup.connPool.removeDevice(devAddrStr)
 				}
 			}
-
 		}
-
 	}
 
-	//加入新的组
-
+	// 加入新的组
 	if isPublicGroupID(groupid) {
-
 		if g, ok := getPublicGroup(groupid); ok {
-			dev.setGroupID(groupid)
 			g.setDevice(dev.ID, dev)
-			if devAddr != nil {
+			if devAddr != nil && dev.isOnline() {
 				g.connPool.ensureDevice(devAddrStr, dev)
 			}
-			group = strconv.Itoa(g.ID) + g.Name
-
+			gName, _, _, _ := g.snapshotMeta()
+			group = strconv.Itoa(g.ID) + gName
 		} else {
-
 			return "", fmt.Errorf("group not found")
-
 		}
 	} else if isPrivateGroupID(groupid) {
-
 		if user, okok := userlist.Load(dev.CallSign); okok {
 			privateGroup, exists := user.(*userinfo).Groups[groupid]
 			if !exists {
 				return "", fmt.Errorf("private group not found")
 			}
 			privateGroup.setDevice(dev.ID, dev)
-			if devAddr != nil {
+			if devAddr != nil && dev.isOnline() {
 				privateGroup.connPool.ensureDevice(devAddrStr, dev)
 			}
-			group = strconv.Itoa(privateGroup.ID) + privateGroup.Name
-
+			gName, _, _, _ := privateGroup.snapshotMeta()
+			group = strconv.Itoa(privateGroup.ID) + gName
 		} else {
 			return "", fmt.Errorf("user not found")
 		}
-
-		//私有房间
-
-		dev.setGroupID(groupid)
-
 	} else {
 		return "", fmt.Errorf("reserved or invalid group")
-
 	}
 
 	return
@@ -708,13 +832,12 @@ func addPublicGroup(pg *group) error {
 
 	pg.AllowCALLSSID = strings.Join(pg.AllowCALLSSIDList, ",")
 
-	//	fmt.Println("user:", e)
 	var devllist = convertIntArray2Str(pg.DevList)
 	query := `INSERT INTO public_groups (name,type,allow_callsign_ssid,callsign,ower_id,password,devlist,
 		note,create_time,update_time	) 
 	VALUES (?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`
 
-	_, err := db.Exec(query, pg.Name, pg.Type, pg.AllowCALLSSID, pg.OwerCallsign, pg.OwerID, pg.Password, devllist,
+	res, err := db.Exec(query, pg.Name, pg.Type, pg.AllowCALLSSID, pg.OwerCallsign, pg.OwerID, pg.Password, devllist,
 		pg.Note)
 
 	if err != nil {
@@ -722,12 +845,15 @@ func addPublicGroup(pg *group) error {
 		return err
 	}
 
-	newpg := getGroup(pg.Name)
-
+	var newpg *group
+	if id, idErr := res.LastInsertId(); idErr == nil && id > 0 {
+		newpg = getGroupByID(int(id))
+	}
 	if newpg == nil {
-
+		newpg = getGroup(pg.Name)
+	}
+	if newpg == nil {
 		return fmt.Errorf("群组添加失败")
-
 	}
 	if _, ok := getPublicGroup(newpg.ID); !ok {
 		newpg.connPool = &currentConnPool{devConnMap: make(map[string]*deviceInfo)}
@@ -737,8 +863,6 @@ func addPublicGroup(pg *group) error {
 		}
 		setPublicGroup(newpg.ID, newpg)
 	}
-
-	//initPublicGroup()
 
 	return nil
 
@@ -766,29 +890,25 @@ func updatePublicGroup(pg *group) error {
 	}
 
 	if p, ok := getPublicGroup(pg.ID); ok {
-
+		p.metaMu.Lock()
+		oldType := p.Type
 		p.Name = pg.Name
-
-		//类型从其他改成7，需要启动mixPCM
-		if pg.Type == 7 && p.Type != 7 {
-			p.startMixPCM()
-		}
-		//从7改为其他 需要停止mixPCM
-		if pg.Type != 7 && p.Type == 7 {
-			p.stopMixPCM()
-		}
-
 		p.Type = pg.Type
-
 		p.Note = pg.Note
 		p.UpdateTime = time.Now().Format("2006-01-02 15:04:05")
 		p.AllowCALLSSID = pg.AllowCALLSSID
-		p.AllowCALLSSIDList = pg.AllowCALLSSIDList
-		//p.connPool.allowCALLSSID = pg.AllowCALLSSIDList
+		p.AllowCALLSSIDList = append([]string(nil), pg.AllowCALLSSIDList...)
 		p.Password = pg.Password
+		p.metaMu.Unlock()
 
-		//p.connPool.allowCALLSSID = pg.AllowCALLSSIDList
-
+		// 类型从其他改成 7，需要启动 mixPCM；从 7 改为其他需要停止 mixPCM
+		if pg.Type == 7 && oldType != 7 {
+			p.startMixPCM()
+		}
+		if pg.Type != 7 && oldType == 7 {
+			p.stopMixPCM()
+		}
+		callWSHub.revokeUnauthorizedSubscriptions(p)
 	}
 
 	return nil
@@ -796,18 +916,40 @@ func updatePublicGroup(pg *group) error {
 }
 
 func deletePublicGroup(pg *group) error {
+	if pg == nil || pg.ID < 1000 {
+		return fmt.Errorf("内置公共房间不可删除")
+	}
 
-	_, err := db.Exec(`delete from public_groups  where id=?`, pg.ID)
+	tx, err := db.Begin()
 	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(`UPDATE devices SET group_id=0, update_time=CURRENT_TIMESTAMP WHERE group_id=?`, pg.ID); err != nil {
+		log.Println("migrate devices before deleting public group failed:", err)
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM public_groups WHERE id=?`, pg.ID); err != nil {
 		log.Println("delete public group failed, ", err)
 		return err
 	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
 
+	// 将原房间内内存设备迁回 0 号公共大厅，避免设备成为孤儿或无法切组
 	if p, ok := getPublicGroup(pg.ID); ok {
+		for _, dev := range p.snapshotDevices() {
+			if _, err := changeDevGroup(dev, 0); err != nil {
+				log.Printf("migrate device %s from deleted group %d to 0 failed: %v", dev.CallSignSSID, pg.ID, err)
+			}
+		}
 		p.stopMixPCM()
 	}
 
 	deletePublicGroupEntry(pg.ID)
+	callWSHub.onPublicGroupRemoved(pg.ID)
 
 	return nil
 
@@ -818,13 +960,13 @@ func getGroupListForDevice(packet []byte) []byte {
 	grouplist := make([]minigroup, 0)
 
 	for _, v := range snapshotPublicGroups() {
-
+		name, gtype, online, total := v.snapshotMeta()
 		g := minigroup{
 			ID:              v.ID,
-			Name:            v.Name,
-			Type:            v.Type,
-			OnlineDevNumber: v.OnlineDevNumber,
-			TotalDevNumber:  v.TotalDevNumber,
+			Name:            name,
+			Type:            gtype,
+			OnlineDevNumber: online,
+			TotalDevNumber:  total,
 		}
 		grouplist = append(grouplist, g)
 

@@ -41,24 +41,9 @@ func createRegUser(e *reguser) error {
 	query := `INSERT INTO registers (callsign, name, phone,sex,address,birthday,mail, password, op_cert_path, license_path, status,note) 
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
-	stmt, err := db.Prepare(query)
-
+	res, err := db.Exec(query, e.CallSign, e.Name, e.Phone, e.Sex, e.Address, e.Birthday, e.Mail, password, e.OpCertPath, e.LicensePath, e.Status, e.Note)
 	if err != nil {
-		log.Println("add reg user failed 1 , ", err, '\n', query)
-		return err
-	}
-
-	res, err := stmt.Exec(e.CallSign, e.Name, e.Phone, e.Sex, e.Address, e.Birthday, e.Mail, password, e.OpCertPath, e.LicensePath, e.Status, e.Note)
-	if err != nil {
-		log.Println("add reg user failed 2, ", err, '\n', query)
-
-		err2 := updateRegUserCertPath(e.OpCertPath, e.LicensePath, e.CallSign)
-
-		if err2 != nil {
-			log.Println("add reg user ok , ", err, '\n', query)
-			return nil
-		}
-
+		log.Println("add reg user failed, ", err, '\n', query)
 		return err
 	}
 
@@ -69,6 +54,7 @@ func createRegUser(e *reguser) error {
 		return err
 	}
 
+	e.ID = int(id)
 	log.Println("插入注册用户数据到数据库", id)
 
 	return nil
@@ -167,15 +153,14 @@ func addUserReg(ctx context.Context, u *reguser) error {
 		Name:     r.Name,
 		Phone:    r.Phone,
 		Password: r.Password,
-		CallSign: r.CallSign,
+		CallSign: strings.ToUpper(strings.TrimSpace(r.CallSign)),
 		Birthday: r.Birthday,
 		Sex:      r.Sex,
 		Address:  r.Address,
 		Mail:     r.Mail,
 		Status:   1,
+		Roles:    []string{"ham"},
 	}
-
-	//	fmt.Println("user:", e)
 
 	query := `INSERT INTO users 
 	 (pid,
@@ -202,16 +187,16 @@ func addUserReg(ctx context.Context, u *reguser) error {
 	VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
 		CURRENT_TIMESTAMP,0,CURRENT_TIMESTAMP)`
 
-	stmt, err := db.Prepare(query)
-
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		log.Println("add user failed 1 , ", err, '\n', query)
+		log.Println("addUserReg begin tx failed, ", err)
 		return err
 	}
+	defer tx.Rollback()
 
 	e.Avatar = conf.WeiXin.AvatarURL
 
-	res, err := stmt.Exec(e.PID, e.Name, e.Phone, e.Sex, e.CallSign, e.Gird, e.Address, e.Birthday, e.Introduction, e.NickName, e.OpenID, e.LastLoginIP, e.LastLoginTime,
+	res, err := tx.ExecContext(ctx, query, e.PID, e.Name, e.Phone, e.Sex, e.CallSign, e.Gird, e.Address, e.Birthday, e.Introduction, e.NickName, e.OpenID, e.LastLoginIP, e.LastLoginTime,
 		e.Avatar, e.Status, e.Password, "ham", e.AlarmMsg)
 
 	if err != nil {
@@ -226,7 +211,7 @@ func addUserReg(ctx context.Context, u *reguser) error {
 		return err
 	}
 
-	_, err = db.Exec(`update registers set 
+	_, err = tx.ExecContext(ctx, `update registers set 
      status = 2 ,note = ?,
      update_time=CURRENT_TIMESTAMP 
 	 where id=?`,
@@ -236,8 +221,12 @@ func addUserReg(ctx context.Context, u *reguser) error {
 		return err
 	}
 
-	fmt.Println(id)
+	if err := tx.Commit(); err != nil {
+		log.Println("addUserReg commit tx failed, ", err)
+		return err
+	}
 
+	e.ID = int(id)
 	e.userinit()
 	userlist.Store(e.CallSign, e)
 

@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net"
-	"regexp"
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,6 +21,8 @@ import (
 type udpEndpoint struct {
 	addr    *net.UDPAddr
 	addrStr string
+	localIP netip.Addr
+	oob     []byte
 }
 
 type deviceInfo struct {
@@ -45,8 +47,11 @@ type deviceInfo struct {
 	ISCerted        bool   `json:"is_certed" db:"is_certed"` //是否认证过
 	Traffic         int    `json:"traffic"`                  //流量消耗
 
-	udpAddr    atomic.Pointer[udpEndpoint]
-	udpSocket  *net.UDPConn
+	udpAddr         atomic.Pointer[udpEndpoint]
+	udpSocketAtomic atomic.Pointer[net.UDPConn]
+	hbMu            sync.Mutex
+	hbStop          chan struct{}
+	groupChangeMu   sync.Mutex
 	CreateTime string         `json:"create_time" db:"create_time"` //加入时间
 	UpdateTime string         `json:"update_time" db:"update_time"` //信息更新时间
 	OnlineTime string         `json:"online_time" db:"online_time"` //设备上线时间
@@ -296,66 +301,125 @@ func (d *deviceInfo) markOfflineIfExpired(now time.Time, timeout time.Duration) 
 }
 
 func (d *deviceInfo) setUDPAddr(addr *net.UDPAddr) {
-	if addr == nil {
-		d.udpAddr.Store(nil)
-		return
-	}
-	d.udpAddr.Store(&udpEndpoint{addr: addr, addrStr: addr.String()})
+	d.setUDPEndpoint(addr, "", netip.Addr{})
 }
 
 func (d *deviceInfo) setUDPAddrWithStr(addr *net.UDPAddr, addrStr string) {
+	d.setUDPEndpoint(addr, addrStr, netip.Addr{})
+}
+
+func (d *deviceInfo) setUDPEndpoint(addr *net.UDPAddr, addrStr string, localIP netip.Addr) {
 	if addr == nil {
 		d.udpAddr.Store(nil)
 		return
 	}
-	if ep := d.udpAddr.Load(); ep != nil && ep.addrStr == addrStr {
-		return
+	if localIP.IsValid() {
+		localIP = localIP.Unmap()
 	}
 	if addrStr == "" {
 		addrStr = addr.String()
 	}
-	d.udpAddr.Store(&udpEndpoint{addr: addr, addrStr: addrStr})
+	if ep := d.udpAddr.Load(); ep != nil && ep.addrStr == addrStr && ep.localIP == localIP {
+		return
+	}
+	d.udpAddr.Store(&udpEndpoint{
+		addr:    addr,
+		addrStr: addrStr,
+		localIP: localIP,
+		oob:     pktInfoOOBForIP(localIP),
+	})
 }
 
 func (d *deviceInfo) clearUDPAddr() {
 	d.udpAddr.Store(nil)
 }
 
-func (d *deviceInfo) getUDPAddr() (*net.UDPAddr, string) {
+func (d *deviceInfo) getUDPEndpoint() (*net.UDPAddr, string, netip.Addr, []byte) {
 	if d == nil {
-		return nil, ""
+		return nil, "", netip.Addr{}, nil
 	}
 	ep := d.udpAddr.Load()
 	if ep == nil {
-		return nil, ""
+		return nil, "", netip.Addr{}, nil
 	}
-	return ep.addr, ep.addrStr
+	return ep.addr, ep.addrStr, ep.localIP, ep.oob
 }
 
-func (d *deviceInfo) sendHeartbear() {
+func (d *deviceInfo) getUDPAddr() (*net.UDPAddr, string) {
+	addr, addrStr, _, _ := d.getUDPEndpoint()
+	return addr, addrStr
+}
 
+func (d *deviceInfo) hasUDPSocket() bool {
+	return d != nil && d.udpSocketAtomic.Load() != nil
+}
+
+func (d *deviceInfo) startHeartbeat(conn *net.UDPConn) {
+	if d == nil {
+		return
+	}
+	d.hbMu.Lock()
+	defer d.hbMu.Unlock()
+	if conn != nil {
+		d.udpSocketAtomic.Store(conn)
+	}
+	if d.hbStop != nil {
+		return
+	}
+	stop := make(chan struct{})
+	d.hbStop = stop
+	go d.sendHeartbear(stop)
+}
+
+func (d *deviceInfo) stopHeartbeat() {
+	if d == nil {
+		return
+	}
+	d.hbMu.Lock()
+	d.udpSocketAtomic.Store(nil)
+	if d.hbStop != nil {
+		close(d.hbStop)
+		d.hbStop = nil
+	}
+	d.hbMu.Unlock()
+}
+
+func (d *deviceInfo) sendHeartbear(stop chan struct{}) {
 	packet := encodeNRL21(d.CallSign, 200, 2, 200, 0, []byte{})
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
 
-	for {
-
-		if d.udpSocket != nil {
-			//发送心跳包
-			if addr, _ := d.getUDPAddr(); addr != nil {
-				_, err := d.udpSocket.WriteToUDP(packet, addr)
-				if err != nil {
-					log.Println("send hb err:", err, addr)
-					d.udpSocket = globelconn
+	sendOnce := func() bool {
+		sock := d.udpSocketAtomic.Load()
+		if sock == nil {
+			return false
+		}
+		if addr, _, localIP, oob := d.getUDPEndpoint(); addr != nil {
+			if _, err := writeUDPPacketWithOOB(sock, packet, addr, localIP, oob); err != nil {
+				log.Println("send hb err:", err, addr)
+				// 仅在仍处于运行状态时尝试切回最新 globelconn，不覆盖 Stop() 置空
+				if globelconn != nil {
+					d.udpSocketAtomic.CompareAndSwap(sock, globelconn)
 				}
 			}
-			time.Sleep(time.Second * 2)
-
-		} else {
-			fmt.Println("send hb stoped: device udp socket is nil")
-			break
 		}
-
+		return true
 	}
 
+	if !sendOnce() {
+		return
+	}
+
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			if !sendOnce() {
+				return
+			}
+		}
+	}
 }
 
 func checkdeviceOnline() {
@@ -374,18 +438,18 @@ func checkdeviceOnline() {
 		for _, vv := range snapshotPublicGroups() {
 
 			change := false
-			vv.OnlineDevNumber = 0
+			onlineCount := 0
 
 			vv.connPool.mu.Lock()
 			for kkk, vvv := range vv.connPool.devConnMap {
-				//255设备不参与在线统计，永远在线
+				// 255设备不参与在线统计，永远在线
 				if vvv.getDevModel() == 255 || vvv.SSID == 255 {
 					continue
 				}
 
-				// 清理过期条目：设备地址已变化，旧key需要删除，不影响设备在线状态
+				// 清理幽灵成员或已离线/地址已变化的残留条目
 				addr, addrStr := vvv.getUDPAddr()
-				if addr != nil && kkk != addrStr {
+				if vvv.getGroupID() != vv.ID || addr == nil || !vvv.isOnline() || kkk != addrStr {
 					delete(vv.connPool.devConnMap, kkk)
 					change = true
 					continue
@@ -400,7 +464,7 @@ func checkdeviceOnline() {
 					continue
 				}
 
-				vv.OnlineDevNumber = vv.OnlineDevNumber + 1
+				onlineCount++
 				onlineMap[vvv.ID] = vvv
 			}
 
@@ -410,25 +474,24 @@ func checkdeviceOnline() {
 			}
 			vv.connPool.mu.Unlock()
 
-			vv.TotalDevNumber = vv.deviceCount()
+			vv.setDevCounts(onlineCount, vv.deviceCount())
 
-			onlineDeviceTotal = onlineDeviceTotal + vv.OnlineDevNumber
+			onlineDeviceTotal += onlineCount
 
 		}
 
-		//u.(*userinfo).Groups[dev.GroupID]
 		userlist.Range(func(k, v any) bool {
 			for _, vv := range v.(*userinfo).Groups {
 
 				change := false
-				vv.OnlineDevNumber = 0
+				onlineCount := 0
 
 				vv.connPool.mu.Lock()
 				for kkk, vvv := range vv.connPool.devConnMap {
 
-					// 清理过期条目：设备地址已变化，旧key需要删除，不影响设备在线状态
+					// 清理幽灵成员或已离线/地址已变化的残留条目
 					addr, addrStr := vvv.getUDPAddr()
-					if addr != nil && kkk != addrStr {
+					if vvv.getGroupID() != vv.ID || addr == nil || !vvv.isOnline() || kkk != addrStr {
 						delete(vv.connPool.devConnMap, kkk)
 						change = true
 						continue
@@ -443,7 +506,7 @@ func checkdeviceOnline() {
 						continue
 					}
 
-					vv.OnlineDevNumber = vv.OnlineDevNumber + 1
+					onlineCount++
 					onlineMap[vvv.ID] = vvv
 
 				}
@@ -452,8 +515,8 @@ func checkdeviceOnline() {
 				}
 				vv.connPool.mu.Unlock()
 
-				vv.TotalDevNumber = vv.deviceCount()
-				onlineDeviceTotal = onlineDeviceTotal + vv.OnlineDevNumber
+				vv.setDevCounts(onlineCount, vv.deviceCount())
+				onlineDeviceTotal += onlineCount
 
 			}
 			return true
@@ -514,6 +577,7 @@ func initAllDevList() {
 			&dev.CreateTime, &dev.UpdateTime, &dev.OnlineTime, &dev.Note, &dev.RFType)
 		if err != nil {
 			log.Println("query  all device rows err:", err)
+			continue
 		}
 
 		callsignSSID := getCallsignSSID(dev.CallSign, dev.SSID)
@@ -587,7 +651,15 @@ func initAllDevList() {
 }
 
 func (d *deviceInfo) String() string {
-	return fmt.Sprintf("%v,%v-%v,%v,%v,%v", d.LastVoiceEndTime.Format("2006-01-02 15:04:05"), d.CallSign, d.SSID, d.ID, d.GroupID, d.LastVoiceDuration/1000+1)
+	d.stateMu.RLock()
+	lastEnd := d.LastVoiceEndTime
+	callsign := d.CallSign
+	ssid := d.SSID
+	id := d.ID
+	groupID := d.GroupID
+	dur := d.LastVoiceDuration
+	d.stateMu.RUnlock()
+	return fmt.Sprintf("%v,%v-%v,%v,%v,%v", lastEnd.Format("2006-01-02 15:04:05"), callsign, ssid, id, groupID, dur/1000+1)
 
 }
 
@@ -684,14 +756,13 @@ func getOnlineDevicelist(limit, page int, callsign string, groupid string, sorts
 	for _, v := range onlineMap {
 
 		match := true
-		yes, _ := regexp.MatchString(callsign, v.CallSign)
-		if callsign != "" && !yes {
+		if callsign != "" && !strings.Contains(strings.ToUpper(v.CallSign), callsign) {
 			match = false
 		}
 
 		if groupid != "" {
 			gid, err := strconv.Atoi(groupid)
-			if err != nil || v.GroupID != gid {
+			if err != nil || v.getGroupID() != gid {
 				match = false
 			}
 		}
@@ -778,11 +849,42 @@ func getDeviceByDMRID(dmrid string) (dev *deviceInfo) {
 
 }
 
+func (d *deviceInfo) updateEEPROMAndSend(mutate func(buf []byte) error) ([]byte, error) {
+	if d == nil {
+		return nil, errors.New("device is not found")
+	}
+
+	d.stateMu.Lock()
+	if d.DeviceParm == nil || len(d.DeviceParm.data) < 512 {
+		d.stateMu.Unlock()
+		return nil, errors.New("device eeprom data not ready")
+	}
+	buf := append([]byte(nil), d.DeviceParm.data...)
+	if err := mutate(buf); err != nil {
+		d.stateMu.Unlock()
+		return nil, err
+	}
+	copy(d.DeviceParm.data, buf)
+	callsign := d.CallSign
+	ssid := d.SSID
+	d.stateMu.Unlock()
+
+	newpacket := encodeNRL21(callsign, ssid, 3, 0, 0, []byte{0x03})
+	newpacket = append(newpacket, buf...)
+	if addr, _, localIP, oob := d.getUDPEndpoint(); addr != nil && globelconn != nil {
+		writeUDPPacketWithOOB(globelconn, newpacket, addr, localIP, oob)
+	}
+	time.Sleep(200 * time.Millisecond)
+
+	rescode, _ := jsonextra.Marshal(d)
+	return rescode, nil
+}
+
 func queryDeviceParm(callsignwithssid string) (dev *deviceInfo, err error) {
 
 	if dev, ok := getDevByCallsignSSID(callsignwithssid); ok {
-		if addr, _ := dev.getUDPAddr(); addr != nil {
-			globelconn.WriteToUDP(encodeNRL21(dev.CallSign, dev.SSID, 3, 0, 0, []byte{0x01}), addr)
+		if addr, _, localIP, oob := dev.getUDPEndpoint(); addr != nil && globelconn != nil {
+			writeUDPPacketWithOOB(globelconn, encodeNRL21(dev.CallSign, dev.SSID, 3, 0, 0, []byte{0x01}), addr, localIP, oob)
 		}
 
 		time.Sleep(300 * time.Millisecond)
@@ -797,21 +899,19 @@ func queryDeviceParm(callsignwithssid string) (dev *deviceInfo, err error) {
 
 func changeDeviceByteParm(callsignssid string, offset int, str string) (res []byte, err error) {
 
-	val, _ := strconv.Atoi(str)
+	val, err := strconv.Atoi(str)
+	if err != nil || val < 0 || val > 255 {
+		return nil, errors.New("invalid byte parameter")
+	}
 
 	if d, ok := getDevByCallsignSSID(callsignssid); ok {
-
-		d.DeviceParm.data[offset] = byte(val)
-		newpacket := encodeNRL21(d.CallSign, d.SSID, 3, 0, 0, []byte{0x03})
-		newpacket = append(newpacket, d.DeviceParm.data...)
-		if addr, _ := d.getUDPAddr(); addr != nil {
-			globelconn.WriteToUDP(newpacket, addr)
-		}
-		time.Sleep(200 * time.Millisecond)
-
-		rescode, _ := jsonextra.Marshal(d)
-		return rescode, nil
-
+		return d.updateEEPROMAndSend(func(buf []byte) error {
+			if offset < 0 || offset >= len(buf) {
+				return errors.New("eeprom offset out of range")
+			}
+			buf[offset] = byte(val)
+			return nil
+		})
 	}
 
 	return nil, errors.New("device is not found")
@@ -821,34 +921,23 @@ func changeDeviceByteParm(callsignssid string, offset int, str string) (res []by
 func changeDeviceCallsignSSIDParm(callsignssid string, newcallsignssid string) (res []byte, err error) {
 
 	s := strings.Split(newcallsignssid, "-")
+	if len(s) != 2 {
+		return nil, errors.New("callsign or ssid error")
+	}
 
-	callsign := s[0]
-	ssid, _ := strconv.Atoi(s[1])
-
-	if !IsCallSign(callsign) || len(callsign) > 6 || len(callsign) < 3 || ssid > 255 {
+	callsign := strings.ToUpper(strings.TrimSpace(s[0]))
+	ssid, err := strconv.Atoi(strings.TrimSpace(s[1]))
+	if err != nil || !IsCallSign(callsign) || len(callsign) > 6 || len(callsign) < 3 || ssid < 0 || ssid > 255 {
 		return nil, errors.New("callsign or ssid error")
 	}
 
 	if d, ok := getDevByCallsignSSID(callsignssid); ok {
-
-		d.DeviceParm.data[64] = byte(ssid)
-		copy(d.DeviceParm.data[65:71], callsign)
-		if len(callsign) == 5 {
-			d.DeviceParm.data[70] = 0
-		}
-		if len(callsign) == 4 {
-			d.DeviceParm.data[69] = 0
-		}
-		newpacket := encodeNRL21(d.CallSign, d.SSID, 3, 0, 0, []byte{0x03})
-		newpacket = append(newpacket, d.DeviceParm.data...)
-		if addr, _ := d.getUDPAddr(); addr != nil {
-			globelconn.WriteToUDP(newpacket, addr)
-		}
-		time.Sleep(200 * time.Millisecond)
-
-		rescode, _ := jsonextra.Marshal(d)
-		return rescode, nil
-
+		return d.updateEEPROMAndSend(func(buf []byte) error {
+			buf[64] = byte(ssid)
+			clear(buf[65:71])
+			copy(buf[65:71], callsign)
+			return nil
+		})
 	}
 
 	return nil, errors.New("device is not found")
@@ -907,43 +996,22 @@ func changeDeviceIPParm(callsignssid string, ip ipparm) (res []byte, err error) 
 	}
 
 	if d, ok := getDevByCallsignSSID(callsignssid); ok {
-
-		for _, v := range lip {
-			d.DeviceParm.data[ip.localIPOffset] = v
-			ip.localIPOffset++
-		}
-
-		for _, v := range netmask {
-			d.DeviceParm.data[ip.localNetmaskOffset] = v
-			ip.localNetmaskOffset++
-		}
-
-		for _, v := range gateway {
-			d.DeviceParm.data[ip.gatewayOffset] = v
-			ip.gatewayOffset++
-		}
-
-		for _, v := range dns {
-			d.DeviceParm.data[ip.dnsOffset] = v
-			ip.dnsOffset++
-		}
-
-		for _, v := range ip.destIPValue {
-			d.DeviceParm.data[ip.destIPOffset] = byte(v)
-			ip.destIPOffset++
-		}
-		d.DeviceParm.data[ip.destIPOffset] = 0
-
-		newpacket := encodeNRL21(d.CallSign, d.SSID, 3, 0, 0, []byte{0x03})
-		newpacket = append(newpacket, d.DeviceParm.data...)
-		if addr, _ := d.getUDPAddr(); addr != nil {
-			globelconn.WriteToUDP(newpacket, addr)
-		}
-		time.Sleep(200 * time.Millisecond)
-
-		rescode, _ := jsonextra.Marshal(d)
-		return rescode, nil
-
+		return d.updateEEPROMAndSend(func(buf []byte) error {
+			if ip.localIPOffset < 0 || ip.localIPOffset+4 > len(buf) ||
+				ip.localNetmaskOffset < 0 || ip.localNetmaskOffset+4 > len(buf) ||
+				ip.gatewayOffset < 0 || ip.gatewayOffset+4 > len(buf) ||
+				ip.dnsOffset < 0 || ip.dnsOffset+4 > len(buf) ||
+				ip.destIPOffset < 0 || ip.destIPOffset+len(ip.destIPValue)+1 > len(buf) {
+				return errors.New("eeprom ip offset out of range")
+			}
+			copy(buf[ip.localIPOffset:], lip)
+			copy(buf[ip.localNetmaskOffset:], netmask)
+			copy(buf[ip.gatewayOffset:], gateway)
+			copy(buf[ip.dnsOffset:], dns)
+			copy(buf[ip.destIPOffset:], ip.destIPValue)
+			buf[ip.destIPOffset+len(ip.destIPValue)] = 0
+			return nil
+		})
 	}
 
 	return nil, errors.New("device is not found")
@@ -956,10 +1024,10 @@ func DeviceAT(at *ATcommand) (dev *deviceInfo, err error) {
 
 		atcommand := append([]byte{0x01}, []byte(at.String())...)
 
-		packet := encodeNRL21(at.CallSign, at.SSID, 11, 11, d.DMRID, []byte(atcommand))
+		packet := encodeNRL21(at.CallSign, at.SSID, 11, 11, d.getDMRID(), []byte(atcommand))
 
-		if addr, _ := d.getUDPAddr(); addr != nil && globelconn != nil {
-			globelconn.WriteToUDP(packet, addr)
+		if addr, _, localIP, oob := d.getUDPEndpoint(); addr != nil && globelconn != nil {
+			writeUDPPacketWithOOB(globelconn, packet, addr, localIP, oob)
 		}
 
 		return d, nil
@@ -972,23 +1040,20 @@ func DeviceAT(at *ATcommand) (dev *deviceInfo, err error) {
 
 func changeDeviceUint16Parm(callsignssid string, offset int, str string) (res []byte, err error) {
 
-	val, _ := strconv.Atoi(str)
+	val, err := strconv.Atoi(str)
+	if err != nil || val < 0 || val > 65535 {
+		return nil, errors.New("invalid uint16 parameter")
+	}
 
 	if d, ok := getDevByCallsignSSID(callsignssid); ok {
-
-		d.DeviceParm.data[offset+1] = byte(val & 0xFF)
-		d.DeviceParm.data[offset] = byte(val >> 8)
-
-		newpacket := encodeNRL21(d.CallSign, d.SSID, 3, 0, 0, []byte{0x03})
-		newpacket = append(newpacket, d.DeviceParm.data...)
-		if addr, _ := d.getUDPAddr(); addr != nil {
-			globelconn.WriteToUDP(newpacket, addr)
-		}
-		time.Sleep(200 * time.Millisecond)
-
-		rescode, _ := jsonextra.Marshal(d)
-		return rescode, nil
-
+		return d.updateEEPROMAndSend(func(buf []byte) error {
+			if offset < 0 || offset+1 >= len(buf) {
+				return errors.New("eeprom offset out of range")
+			}
+			buf[offset+1] = byte(val & 0xFF)
+			buf[offset] = byte(val >> 8)
+			return nil
+		})
 	}
 
 	return nil, errors.New("device is not found")
@@ -998,40 +1063,29 @@ func changeDeviceUint16Parm(callsignssid string, offset int, str string) (res []
 func changeDevice1W(ctr *control) (res []byte, err error) {
 
 	if d, ok := getDevByCallsignSSID(getCallsignSSID(ctr.CallSign, ctr.SSID)); ok {
+		return d.updateEEPROMAndSend(func(buf []byte) error {
+			oneParm := bytes.Split(bytes.Split(buf[128:160], []byte{0x00})[0], []byte{','})
+			if len(oneParm) < 6 {
+				expanded := make([][]byte, 6)
+				copy(expanded, oneParm)
+				oneParm = expanded
+			}
+			oneParm[1] = []byte(ctr.OneTransmitFreq)
+			oneParm[2] = []byte(ctr.OneReciveFreq)
+			oneParm[3] = []byte(ctr.OneReciveCXCSS)
+			oneParm[4] = []byte(strconv.Itoa(ctr.OneSQLLevel))
+			oneParm[5] = []byte(ctr.OneTransmitCXCSS)
 
-		oneParm := bytes.Split(bytes.Split(d.DeviceParm.data[128:160], []byte{0x00})[0], []byte{','})
-		if len(oneParm) < 6 {
-			oneParm = make([][]byte, 6)
-		}
-		//oneParm[0] = []byte{'0'}  //无需修改，使用原始的GBW数据
-		oneParm[1] = []byte(ctr.OneTransmitFreq)
-		oneParm[2] = []byte(ctr.OneReciveFreq)
-		oneParm[3] = []byte(ctr.OneReciveCXCSS)
-		oneParm[4] = []byte(strconv.Itoa(ctr.OneSQLLevel))
-		oneParm[5] = []byte(ctr.OneTransmitCXCSS)
-		//oneParm[6] = []byte{'0'}  //无需修改，使用原始的fLAG值
-
-		p := bytes.Join(oneParm, []byte{','})
-		p = append(p, 0x00)
-
-		fmt.Println("One w:", string(p))
-
-		if len(p) > 32 {
-			p = p[:32]
-		}
-		copy(d.DeviceParm.data[128:], p)
-		d.DeviceParm.data[160] = []byte(strconv.Itoa(ctr.OneVolume))[0]
-		d.DeviceParm.data[161] = []byte(strconv.Itoa(ctr.OneMICSensitivity))[0]
-
-		newpacket := append(encodeNRL21(d.CallSign, d.SSID, 3, 0, 0, []byte{0x03}), d.DeviceParm.data...)
-		if addr, _ := d.getUDPAddr(); addr != nil {
-			globelconn.WriteToUDP(newpacket, addr)
-		}
-		time.Sleep(200 * time.Millisecond)
-
-		rescode, _ := jsonextra.Marshal(d)
-		return rescode, nil
-
+			p := bytes.Join(oneParm, []byte{','})
+			p = append(p, 0x00)
+			if len(p) > 32 {
+				p = p[:32]
+			}
+			copy(buf[128:160], p)
+			buf[160] = []byte(strconv.Itoa(ctr.OneVolume))[0]
+			buf[161] = []byte(strconv.Itoa(ctr.OneMICSensitivity))[0]
+			return nil
+		})
 	}
 
 	return nil, errors.New("device is not found")
@@ -1041,40 +1095,32 @@ func changeDevice1W(ctr *control) (res []byte, err error) {
 func changeDevice2W(ctr *control) (res []byte, err error) {
 
 	if d, ok := getDevByCallsignSSID(getCallsignSSID(ctr.CallSign, ctr.SSID)); ok {
+		return d.updateEEPROMAndSend(func(buf []byte) error {
+			twoParm := bytes.Split(bytes.Split(buf[192:227], []byte{0x00})[0], []byte{','})
+			if len(twoParm) < 4 {
+				expanded := make([][]byte, 4)
+				copy(expanded, twoParm)
+				twoParm = expanded
+			}
+			twoParm[0] = []byte(ctr.TwoReciveFreq)
+			twoParm[1] = []byte(ctr.TwoTransmitFreq)
+			twoParm[2] = []byte(ctr.TwoReciveCXCSS)
+			twoParm[3] = []byte(ctr.TwoTransmitCXCSS)
 
-		//oneParm := bytes.Split(bytes.Split(d.DeviceParm.data[128:160], []byte{0x00})[0], []byte{','})
+			p := bytes.Join(twoParm, []byte{','})
+			p = append(p, byte(0x00))
+			if len(p) > 35 {
+				p = p[:35]
+			}
+			copy(buf[192:227], p)
 
-		twoParm := bytes.Split(bytes.Split(d.DeviceParm.data[192:227], []byte{0x00})[0], []byte{','})
-
-		twoParm[0] = []byte(ctr.TwoReciveFreq)
-		twoParm[1] = []byte(ctr.TwoTransmitFreq)
-		twoParm[2] = []byte(ctr.TwoReciveCXCSS)
-		twoParm[3] = []byte(ctr.TwoTransmitCXCSS)
-
-		p := bytes.Join(twoParm, []byte{','})
-
-		fmt.Println("two w : ", string(p))
-
-		p = append(p, byte(0x00))
-
-		copy(d.DeviceParm.data[192:], p)
-
-		d.DeviceParm.data[238] = []byte(strconv.Itoa(ctr.TwoVolume))[0]
-		d.DeviceParm.data[239] = []byte(strconv.Itoa(ctr.TwoSavePower))[0]
-		d.DeviceParm.data[240] = []byte(strconv.Itoa(ctr.TwoSQLLevel))[0]
-		d.DeviceParm.data[242] = []byte(strconv.Itoa(ctr.TwoMICLevel))[0]
-		d.DeviceParm.data[244] = []byte(strconv.Itoa(ctr.TwoTOTLevel))[0]
-
-		newpacket := encodeNRL21(d.CallSign, d.SSID, 3, 0, 0, []byte{0x03})
-		newpacket = append(newpacket, d.DeviceParm.data...)
-		if addr, _ := d.getUDPAddr(); addr != nil {
-			globelconn.WriteToUDP(newpacket, addr)
-		}
-		time.Sleep(200 * time.Millisecond)
-
-		rescode, _ := jsonextra.Marshal(d)
-		return rescode, nil
-
+			buf[238] = []byte(strconv.Itoa(ctr.TwoVolume))[0]
+			buf[239] = []byte(strconv.Itoa(ctr.TwoSavePower))[0]
+			buf[240] = []byte(strconv.Itoa(ctr.TwoSQLLevel))[0]
+			buf[242] = []byte(strconv.Itoa(ctr.TwoMICLevel))[0]
+			buf[244] = []byte(strconv.Itoa(ctr.TwoTOTLevel))[0]
+			return nil
+		})
 	}
 
 	return nil, errors.New("device is not found")
@@ -1122,8 +1168,12 @@ func offlineDevice(dev string) {
 	log.Println("offlineDevice:", dev)
 
 	if d, ok := getDevByCallsignSSID(dev); ok {
-
-		//delete(publicGroupMap[d.GroupID].connPool.devConnMap, d.udpAddr.String())
+		addr, addrStr := d.getUDPAddr()
+		if addr != nil {
+			if gp := groupForDevice(d); gp != nil && gp.connPool != nil {
+				gp.connPool.removeDevice(addrStr)
+			}
+		}
 		d.clearUDPAddr()
 		d.setOnline(false)
 
@@ -1167,19 +1217,21 @@ func delDevice(dev *deviceInfo) error {
 	}
 
 	if d != nil {
+		d.stopHeartbeat()
 		deleteDevByCallsignSSID(d.CallSignSSID)
 		addr, addrStr := d.getUDPAddr()
+		gid := d.getGroupID()
 
-		if isPublicGroupID(d.GroupID) {
-			if g, ok := getPublicGroup(d.GroupID); ok {
+		if isPublicGroupID(gid) {
+			if g, ok := getPublicGroup(gid); ok {
 				g.deleteDevice(d.ID)
 				if addr != nil {
 					g.connPool.removeDevice(addrStr)
 				}
 			}
-		} else if isPrivateGroupID(d.GroupID) {
+		} else if isPrivateGroupID(gid) {
 			if user, ok := userlist.Load(d.CallSign); ok {
-				if oldGroup, exists := user.(*userinfo).Groups[d.GroupID]; exists {
+				if oldGroup, exists := user.(*userinfo).Groups[gid]; exists {
 					oldGroup.deleteDevice(d.ID)
 					if addr != nil {
 						oldGroup.connPool.removeDevice(addrStr)
@@ -1198,26 +1250,25 @@ func updateDevice(e *deviceInfo) error {
 
 	d, ok := getDevByCallsignSSID(getCallsignSSID(e.CallSign, e.SSID))
 
-	//先切内存中的组，校验失败时不落库，避免库和内存不一致
-	if ok && d.GroupID != e.GroupID {
-
-		if d.DevModel == 255 {
-			return errors.New("255设备不能移出999组")
-		}
-
-		if d.DevModel == 200 && e.GroupID == 999 {
-			return errors.New("200设备不能加入255组")
-		}
-
-		if _, err := changeDevGroup(d, e.GroupID); err != nil {
-			return err
+	// 先切内存中的组，校验失败时不落库；若落库失败则回滚内存组号
+	oldGroupID := 0
+	groupChanged := false
+	if ok {
+		oldGroupID = d.getGroupID()
+		if oldGroupID != e.GroupID {
+			if _, err := changeDevGroup(d, e.GroupID); err != nil {
+				return err
+			}
+			groupChanged = true
 		}
 	}
 
 	// Password 不再随接口返回，前端提交空密码表示不修改，从内存或数据库取回旧值
 	if e.Password == "" {
 		if ok {
+			d.stateMu.RLock()
 			e.Password = d.Password
+			d.stateMu.RUnlock()
 		} else if old, err := getDevice(e.CallSign, e.SSID); err == nil {
 			e.Password = old.Password
 		} else {
@@ -1230,6 +1281,9 @@ func updateDevice(e *deviceInfo) error {
 		e.Name, e.Gird, e.DMRID, e.DevType, e.DevModel, e.GroupID, e.Status, e.Priority, e.ChanName, e.RFType, e.Note, e.Password, e.ID)
 	if err != nil {
 		log.Println("update device failed, ", err)
+		if groupChanged {
+			_, _ = changeDevGroup(d, oldGroupID)
+		}
 		return err
 	}
 
@@ -1255,7 +1309,7 @@ func updateDevice(e *deviceInfo) error {
 
 // 将设备当前所属群组持久化到数据库，供不经过 updateDevice 的切组路径使用
 func updateDeviceGroupID(dev *deviceInfo) error {
-	return updateDeviceGroupIDByID(dev.ID, dev.GroupID)
+	return updateDeviceGroupIDByID(dev.ID, dev.getGroupID())
 }
 
 func updateDeviceGroupIDByID(devID, groupID int) error {
@@ -1268,52 +1322,93 @@ func updateDeviceGroupIDByID(devID, groupID int) error {
 	return nil
 }
 
-type groupPersistTask struct {
-	devID   int
-	groupID int
-}
-
+// 按 devID 合并最新 groupID 的单写者持久化队列：
+// 既不阻塞 UDP 热路径，也不会在高压下派生无界乱序协程写 SQLite。
 var (
-	groupPersistOnce sync.Once
-	groupPersistCh   chan groupPersistTask
+	groupPersistOnce   sync.Once
+	groupPersistMu     sync.Mutex
+	groupPersistLatest map[int]int
+	groupPersistSignal chan struct{}
+	groupPersistStop   chan struct{}
+	groupPersistDone   chan struct{}
 )
 
-// enqueueUpdateDeviceGroupID persists device group changes sequentially on a
-// background worker so UDP type 7 group switching does not block packet processing.
-func enqueueUpdateDeviceGroupID(devID, groupID int) {
+func initDeviceGroupPersistWorker() {
 	groupPersistOnce.Do(func() {
-		groupPersistCh = make(chan groupPersistTask, 256)
+		groupPersistLatest = make(map[int]int)
+		groupPersistSignal = make(chan struct{}, 1)
+		groupPersistStop = make(chan struct{})
+		groupPersistDone = make(chan struct{})
 		go func() {
-			for task := range groupPersistCh {
-				if err := updateDeviceGroupIDByID(task.devID, task.groupID); err != nil {
-					log.Println("save device group err:", err)
+			defer close(groupPersistDone)
+			drain := func() {
+				for {
+					groupPersistMu.Lock()
+					if len(groupPersistLatest) == 0 {
+						groupPersistMu.Unlock()
+						return
+					}
+					batch := groupPersistLatest
+					groupPersistLatest = make(map[int]int)
+					groupPersistMu.Unlock()
+					for devID, groupID := range batch {
+						if err := updateDeviceGroupIDByID(devID, groupID); err != nil {
+							log.Println("save device group err:", err)
+						}
+					}
+				}
+			}
+			for {
+				select {
+				case <-groupPersistSignal:
+					drain()
+				case <-groupPersistStop:
+					drain()
+					return
 				}
 			}
 		}()
 	})
+}
 
+func enqueueUpdateDeviceGroupID(devID, groupID int) {
+	initDeviceGroupPersistWorker()
+	groupPersistMu.Lock()
+	groupPersistLatest[devID] = groupID
+	groupPersistMu.Unlock()
 	select {
-	case groupPersistCh <- groupPersistTask{devID: devID, groupID: groupID}:
+	case groupPersistSignal <- struct{}{}:
 	default:
-		go func() {
-			if err := updateDeviceGroupIDByID(devID, groupID); err != nil {
-				log.Println("save device group err:", err)
-			}
-		}()
+	}
+}
+
+func flushDeviceGroupPersist(timeout time.Duration) {
+	if groupPersistStop == nil {
+		return
+	}
+	select {
+	case <-groupPersistStop:
+		return
+	default:
+		close(groupPersistStop)
+	}
+	select {
+	case <-groupPersistDone:
+	case <-time.After(timeout):
 	}
 }
 
 func changeDeviceGroup(e *deviceInfo) error {
 
 	if d, ok := getDevByCallsignSSID(getCallsignSSID(e.CallSign, e.SSID)); ok {
-
-		if d.GroupID != e.GroupID {
-			_, err := changeDevGroup(d, e.GroupID)
-			if err != nil {
+		oldGroupID := d.getGroupID()
+		if oldGroupID != e.GroupID {
+			if _, err := changeDevGroup(d, e.GroupID); err != nil {
 				return err
 			}
 
 			if err := updateDeviceGroupID(d); err != nil {
+				_, _ = changeDevGroup(d, oldGroupID)
 				return err
 			}
 

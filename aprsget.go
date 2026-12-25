@@ -7,7 +7,6 @@ import (
 	"io"
 	"log"
 	"net"
-	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -120,8 +119,8 @@ func (a *APRSTV) GetNRL() {
 	}
 	uri.RawQuery = params.Encode() // 自动编码
 
-	// 发起 POST 请求（无 body）
-	resp, err := http.Post(uri.String(), "", nil)
+	// 发起 POST 请求（带超时与响应体上限）
+	resp, err := platformServerHTTPClient.Post(uri.String(), "", nil)
 	if err != nil {
 		fmt.Println("Request failed:", err)
 		restoreFallbackPlatformList()
@@ -130,7 +129,7 @@ func (a *APRSTV) GetNRL() {
 	defer resp.Body.Close()
 
 	// 读取响应体
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		fmt.Println("Error reading response body:", err)
 		restoreFallbackPlatformList()
@@ -228,8 +227,8 @@ func (a *APRSTV) GetNRLStat() {
 	}
 	uri.RawQuery = params.Encode() // 自动编码
 
-	// 发起 POST 请求（无 body）
-	resp, err := http.Post(uri.String(), "", nil)
+	// 发起 POST 请求（带超时与响应体上限）
+	resp, err := platformServerHTTPClient.Post(uri.String(), "", nil)
 	if err != nil {
 		fmt.Println("Request failed:", err)
 		return
@@ -237,7 +236,7 @@ func (a *APRSTV) GetNRLStat() {
 	defer resp.Body.Close()
 
 	// 读取响应体
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		fmt.Println("Error reading response body:", err)
 		return
@@ -283,6 +282,7 @@ func findNRL() {
 
 	// 仅保留统计信息同步，平台列表由 startPlatformServerSync() 负责维护。
 	Timer := time.NewTicker(60 * time.Second)
+	defer Timer.Stop()
 
 	for range Timer.C {
 		aprstv.GetNRLStat()

@@ -93,6 +93,15 @@ func addrelay(s *relay) error {
 
 }
 
+func getRelayByID(id int) (*relay, error) {
+	r := &relay{}
+	row := db.QueryRow(`SELECT id,name,up_freq,down_freq,send_ctss,recive_ctss,ower_callsign,status,note,create_time,update_time FROM relay WHERE id=?`, id)
+	if err := row.Scan(&r.ID, &r.Name, &r.UPFreq, &r.DownFreq, &r.SendCTSS, &r.ReciveCTSS, &r.OwerCallsign, &r.Status, &r.Note, &r.CreateTime, &r.UpdateTime); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
 func updaterelay(s *relay) error {
 
 	_, err := db.Exec(`update relay set name=?,up_freq=?,down_freq=?,send_ctss=?,recive_ctss=?,status=?,note=?,update_time=CURRENT_TIMESTAMP where id=?`,

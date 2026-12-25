@@ -3,8 +3,11 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"html"
 	"log"
 	"net/http"
 	"net/url"
@@ -16,6 +19,11 @@ import (
 	oidc "github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/crypto/bcrypt"
 	"golang.org/x/oauth2"
+)
+
+var (
+	errOIDCUserNotFound      = errors.New("oidc local user not found")
+	errOIDCPrivilegedAccount = errors.New("该呼号对应管理账号，请联系管理员手工绑定")
 )
 
 // oidcStateCookieName 存放 OIDC 登录过程中的 state|nonce|code_verifier，用于防 CSRF 和 PKCE 校验
@@ -128,10 +136,10 @@ func newVirtualOIDCUserFromInfo(info *oidcUserInfo) *userinfo {
 	u.userinit()
 
 	// 临时用户也放入内存列表，私有房间和语音 WS 才能正常工作。
-	// 若之后同呼号本地用户登录/创建，会被本地用户覆盖。
+	// 若内存中已存在同呼号本地账号，绝不复用或返回本地账号，防止虚拟会话越权接管本地账号。
 	if cached, ok := userlist.LoadOrStore(callsign, u); ok {
 		if old, ok := cached.(*userinfo); ok && !old.OIDCVirtual {
-			return old
+			return u
 		}
 	}
 	if u.DMRID != "" {
@@ -145,16 +153,19 @@ func newVirtualOIDCUserFromInfo(info *oidcUserInfo) *userinfo {
 
 // virtualOIDCUserFromClaims 根据 OIDC virtual token 还原临时用户。
 func virtualOIDCUserFromClaims(claims *Claims) *userinfo {
+	sub := strings.TrimSpace(claims.OIDCSub)
+	if sub == "" {
+		sub = claims.Username
+	}
 	info := &oidcUserInfo{
-		Sub:   claims.Username,
-		Name:  claims.Name,
-		DMRID: claims.DMRID,
-		MDCID: claims.MDCID,
+		Sub:      sub,
+		Callsign: claims.Username,
+		Name:     claims.Name,
+		DMRID:    claims.DMRID,
+		MDCID:    claims.MDCID,
 	}
 	u := newVirtualOIDCUserFromInfo(info)
-	if len(claims.Roles) > 0 {
-		u.Roles = append([]string{}, claims.Roles...)
-	}
+	u.Roles = []string{"ham"}
 	return u
 }
 
@@ -206,7 +217,7 @@ func getOIDCVerifier(ctx context.Context) *oidc.IDTokenVerifier {
 		return oidcVerifier
 	}
 
-	keySet := oidc.NewRemoteKeySet(ctx, issuer+"/oauth/jwks")
+	keySet := oidc.NewRemoteKeySet(context.Background(), issuer+"/oauth/jwks")
 	oidcVerifier = oidc.NewVerifier(issuer, keySet, &oidc.Config{
 		ClientID:             oidcConfValue(conf.OIDC.ClientID),
 		SupportedSigningAlgs: []string{"EdDSA"},
@@ -220,8 +231,7 @@ func getOIDCVerifier(ctx context.Context) *oidc.IDTokenVerifier {
 func oidcRandString(n int) string {
 	b := make([]byte, n)
 	if _, err := rand.Read(b); err != nil {
-		log.Println("oidc rand read err:", err)
-		return ""
+		panic(fmt.Errorf("oidc rand read err: %w", err))
 	}
 	return base64.RawURLEncoding.EncodeToString(b)
 }
@@ -260,6 +270,7 @@ func isMiniProgramRequest(req *http.Request) bool {
 // wx.miniProgram.reLaunch 把 OIDC 结果直接带回小程序页面，不再经过 Web 前端
 // （避免 web-view 缓存旧版前端导致无法回跳）
 func oidcMiniProgramJump(w http.ResponseWriter, mpURL, tip string) {
+	safeTip := html.EscapeString(tip)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	fmt.Fprintf(w, `<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>%s</title>
@@ -272,7 +283,7 @@ body{margin:0;display:flex;flex-direction:column;align-items:center;justify-cont
 <body><div class="spinner"></div><p class="tip">%s</p>
 <script src="https://res.wx.qq.com/open/js/jweixin-1.3.2.js"></script>
 <script>wx.miniProgram.reLaunch({url:%q});</script>
-</body></html>`, tip, tip, mpURL)
+</body></html>`, safeTip, safeTip, mpURL)
 }
 
 // oidcLoginErr 登录失败时跳回前端登录页（hash 路由）并带上错误信息
@@ -311,20 +322,24 @@ func matchOrCreateOIDCUser(info *oidcUserInfo) (*userinfo, error) {
 		// 此类账号需管理员核实身份后手工绑定
 		if checkrole(user, []string{"admin", "master"}) {
 			log.Println("oidc auto-bind rejected for privileged account:", callsign)
-			return nil, fmt.Errorf("该呼号对应管理账号，请联系管理员手工绑定")
+			return nil, errOIDCPrivilegedAccount
 		}
 		_, uerr := db.Exec(`update users set oidc_sub=? where id=?`, info.Sub, user.ID)
 		if uerr != nil {
 			log.Println("oidc bind oidc_sub failed, ", uerr)
 			return nil, uerr
 		}
+		user.OIDCSub = info.Sub
 		log.Println("oidc login bind local user:", callsign)
 		syncOIDCRadioIDs(user, info)
 		return user, nil
 	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
 
 	if !conf.OIDC.AutoProvision {
-		return nil, err
+		return nil, errOIDCUserNotFound
 	}
 
 	//自动建号，默认角色 ham。这里必须补齐所有查询列的默认值，避免 SQLite 插入 NULL 导致后续 Scan 失败。
@@ -407,7 +422,7 @@ func matchOrCreateOIDCUser(info *oidcUserInfo) (*userinfo, error) {
 	return user, nil
 }
 
-// httpOIDCConfig 公开接口，前端查询 OIDC 登录是否启用及按钮文案
+// httpOIDCConfig 公开接口，前端查询 OIDC 登录及长期 Token 登录能力配置
 func (j *jsonapi) httpOIDCConfig(w http.ResponseWriter, req *http.Request) {
 
 	sethttphead(w)
@@ -417,11 +432,20 @@ func (j *jsonapi) httpOIDCConfig(w http.ResponseWriter, req *http.Request) {
 		buttonName = "HAM统一认证平台登录"
 	}
 
+	oidcOn := oidcEnabled()
+	tokenOn := longTokenEnabled()
+	issuer := ""
+	if oidcOn || tokenOn {
+		issuer = strings.TrimSuffix(oidcConfValue(conf.OIDC.Issuer), "/")
+	}
+
 	writeJSONResponse(w, &Response{20000, "ok", &struct {
 		Enabled         bool   `json:"enabled"`
 		ButtonName      string `json:"button_name"`
 		DisableRegister bool   `json:"disable_register"`
-	}{oidcEnabled(), buttonName, conf.System.DisableRegister}})
+		TokenLogin      bool   `json:"token_login"`
+		Issuer          string `json:"issuer,omitempty"`
+	}{oidcOn, buttonName, conf.System.DisableRegister, tokenOn, issuer}})
 }
 
 // httpOIDCLogin 发起 OIDC 登录：生成 state/nonce/PKCE，302 到 Provider 授权端点
@@ -532,18 +556,27 @@ func (j *jsonapi) httpOIDCCallback(w http.ResponseWriter, req *http.Request) {
 		oidcLoginErr(w, req, "用户信息解析失败")
 		return
 	}
+	if info.Sub != idToken.Subject {
+		log.Printf("oidc sub mismatch: id_token=%q userinfo=%q", idToken.Subject, info.Sub)
+		oidcLoginErr(w, req, "用户身份校验失败")
+		return
+	}
 	userinfoDur := time.Since(oidcStart) - exchangeDur
 
-	//匹配本地账号；未启用自动建号且开启临时登录时，允许无本地账号进入。
+	//匹配本地账号；仅当本地确无该账号、未启用自动建号且开启临时登录时，才允许无本地账号进入。
 	user, err := matchOrCreateOIDCUser(info)
 	if err != nil {
-		if !conf.OIDC.AutoProvision && conf.OIDC.VirtualLogin {
+		if errors.Is(err, errOIDCPrivilegedAccount) {
+			oidcLoginErr(w, req, err.Error())
+			return
+		}
+		if errors.Is(err, errOIDCUserNotFound) && !conf.OIDC.AutoProvision && conf.OIDC.VirtualLogin {
 			user = newVirtualOIDCUserFromInfo(info)
-		} else if !conf.OIDC.AutoProvision {
+		} else if errors.Is(err, errOIDCUserNotFound) && !conf.OIDC.AutoProvision {
 			oidcLoginErr(w, req, "账号不存在，请联系管理员")
 			return
 		} else {
-			oidcLoginErr(w, req, "本地账号创建失败，请联系管理员")
+			oidcLoginErr(w, req, "本地账号匹配或创建失败，请联系管理员")
 			return
 		}
 	}

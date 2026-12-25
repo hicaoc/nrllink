@@ -1,9 +1,11 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -73,9 +75,17 @@ type activeCallEntry struct {
 	promoted  bool
 }
 
+type wsOutboundMsg struct {
+	text     string
+	binary   []byte
+	isBinary bool
+}
+
 type wsCallHub struct {
 	mu                sync.RWMutex
 	clients           map[*wsCallClient]struct{}
+	roomSubs          map[string]map[*wsCallClient]struct{}
+	ipCounts          map[string]int
 	roomStates        map[string]*roomStateEntry
 	activeCalls       map[string]activeCallEntry
 	recent            []wsCallRecord
@@ -88,8 +98,9 @@ type wsCallClient struct {
 	hub           *wsCallHub
 	ws            *websocket.Conn
 	user          *userinfo
+	ip            string
 	done          chan struct{}
-	sendMu        sync.Mutex
+	sendCh        chan wsOutboundMsg
 	mu            sync.Mutex
 	closed        bool
 	lastSeen      time.Time
@@ -97,15 +108,29 @@ type wsCallClient struct {
 	audioBuffers  map[string][]int16
 }
 
-const wsCallAudioFrameSize = 160
-const wsCallMaxBufferedSamples = 500 * 50
-const wsCallClientTimeout = 25 * time.Second
+const (
+	wsCallAudioFrameSize     = 160
+	wsCallMaxBufferedSamples = 500 * 50
+	wsCallClientTimeout      = 25 * time.Second
+	wsCallWriteTimeout       = 2 * time.Second
+	wsCallSendQueueSize      = 64
+	wsCallMaxClients         = 1000
+	wsCallMaxClientsPerIP    = 20
+	wsCallMaxPayloadBytes    = 64 * 1024
+)
+
+var (
+	errWSClientClosed = errors.New("websocket client closed")
+	errWSClientSlow   = errors.New("websocket client send queue full")
+)
 
 var callWSHub = newWSCallHub()
 
 func newWSCallHub() *wsCallHub {
 	return &wsCallHub{
 		clients:           make(map[*wsCallClient]struct{}),
+		roomSubs:          make(map[string]map[*wsCallClient]struct{}),
+		ipCounts:          make(map[string]int),
 		roomStates:        make(map[string]*roomStateEntry),
 		activeCalls:       make(map[string]activeCallEntry),
 		recent:            make([]wsCallRecord, 0, 20),
@@ -248,6 +273,9 @@ func (h *wsCallHub) run() {
 		case <-ticker.C:
 			h.expireInactiveRooms()
 			h.expireInactiveClients()
+			if h.connectedClientCount() == 0 {
+				continue
+			}
 			currentOnlineDevices := currentOnlineDeviceCount()
 			if currentOnlineDevices != h.lastOnlineDevices {
 				h.lastOnlineDevices = currentOnlineDevices
@@ -268,7 +296,8 @@ func (h *wsCallHub) run() {
 func roomsOnlineChecksum() int {
 	sum := 0
 	for _, gp := range snapshotPublicGroups() {
-		sum += gp.ID + gp.OnlineDevNumber*31 + gp.TotalDevNumber*7
+		online, total := gp.getDevCounts()
+		sum += gp.ID + online*31 + total*7
 	}
 	return sum
 }
@@ -367,13 +396,14 @@ func roomStateFromGroup(gp *group) wsRoomState {
 	if gp == nil {
 		return wsRoomState{}
 	}
+	name, gtype, online, total := gp.snapshotMeta()
 	return wsRoomState{
 		RoomKey:         roomKeyFromGroup(gp),
 		RoomID:          gp.ID,
-		RoomName:        gp.Name,
-		RoomType:        gp.Type,
-		OnlineDevNumber: gp.OnlineDevNumber,
-		TotalDevNumber:  gp.TotalDevNumber,
+		RoomName:        name,
+		RoomType:        gtype,
+		OnlineDevNumber: online,
+		TotalDevNumber:  total,
 	}
 }
 
@@ -420,12 +450,16 @@ func sameSpeakers(a, b []wsSpeaker) bool {
 }
 
 func allowedRoomCallsigns(gp *group) map[string]bool {
-	if gp == nil || len(gp.AllowCALLSSIDList) == 0 {
+	if gp == nil {
+		return nil
+	}
+	allowList := gp.getAllowCALLSSIDList()
+	if len(allowList) == 0 {
 		return nil
 	}
 
-	allowed := make(map[string]bool, len(gp.AllowCALLSSIDList))
-	for _, entry := range gp.AllowCALLSSIDList {
+	allowed := make(map[string]bool, len(allowList))
+	for _, entry := range allowList {
 		entry = strings.ToUpper(strings.TrimSpace(entry))
 		if entry == "" {
 			continue
@@ -518,6 +552,9 @@ func (h *wsCallHub) roomsForUser(u *userinfo) []wsRoomState {
 			state.Active = current.Active
 			state.UpdatedAt = current.UpdatedAt
 			state.LastActive = current.LastActive
+			if len(current.Speakers) > 0 {
+				state.Speakers = append([]wsSpeaker(nil), current.Speakers...)
+			}
 		}
 		items = append(items, state)
 	}
@@ -576,7 +613,14 @@ func (h *wsCallHub) trackCallStart(gp *group, callsign string, ssid byte, ts tim
 		Active:         false,
 	}
 
+	recentChanged := false
 	h.mu.Lock()
+	// 覆写前先结算前一段正在进行的通话时长，防止抢话或切人时丢失前一段通话记录
+	if prev, ok := h.activeCalls[state.RoomKey]; ok {
+		if h.promoteActiveCallLocked(state.RoomKey, ts.Sub(prev.startedAt)) {
+			recentChanged = true
+		}
+	}
 	h.roomStates[state.RoomKey] = &roomStateEntry{
 		wsRoomState:  state,
 		lastActivity: ts,
@@ -589,6 +633,9 @@ func (h *wsCallHub) trackCallStart(gp *group, callsign string, ssid byte, ts tim
 	h.mu.Unlock()
 
 	h.broadcastRoomState(state)
+	if recentChanged {
+		h.broadcastRecentCalls()
+	}
 }
 
 func (h *wsCallHub) touchRoomActivity(gp *group, callsign string, ssid byte, ts time.Time, speakers []wsSpeaker) {
@@ -600,6 +647,7 @@ func (h *wsCallHub) touchRoomActivity(gp *group, callsign string, ssid byte, ts 
 	shouldBroadcast := false
 	var state wsRoomState
 	speakers = normalizeSpeakers(speakers)
+	gName, gType, gOnline, gTotal := gp.snapshotMeta()
 
 	h.mu.Lock()
 	entry, ok := h.roomStates[key]
@@ -608,11 +656,11 @@ func (h *wsCallHub) touchRoomActivity(gp *group, callsign string, ssid byte, ts 
 		h.roomStates[key] = entry
 	}
 	wasActive := entry.Active
-	entry.RoomName = gp.Name
+	entry.RoomName = gName
 	entry.RoomID = gp.ID
-	entry.RoomType = gp.Type
-	entry.OnlineDevNumber = gp.OnlineDevNumber
-	entry.TotalDevNumber = gp.TotalDevNumber
+	entry.RoomType = gType
+	entry.OnlineDevNumber = gOnline
+	entry.TotalDevNumber = gTotal
 	entry.Active = true
 	entry.lastActivity = ts
 	entry.UpdatedAt = ts.Format("2006-01-02 15:04:05")
@@ -644,7 +692,7 @@ func (h *wsCallHub) touchRoomActivity(gp *group, callsign string, ssid byte, ts 
 		}
 		entry.Callsign = callsign
 		entry.SSID = ssid
-	} else if gp.Type == 7 {
+	} else if gType == 7 {
 		if entry.Callsign != "" || entry.SSID != 0 || !wasActive {
 			shouldBroadcast = true
 		}
@@ -653,6 +701,9 @@ func (h *wsCallHub) touchRoomActivity(gp *group, callsign string, ssid byte, ts 
 	}
 
 	state = entry.wsRoomState
+	if len(entry.Speakers) > 0 {
+		state.Speakers = append([]wsSpeaker(nil), entry.Speakers...)
+	}
 	h.mu.Unlock()
 
 	if shouldBroadcast {
@@ -663,11 +714,28 @@ func (h *wsCallHub) touchRoomActivity(gp *group, callsign string, ssid byte, ts 
 	}
 }
 
+func (h *wsCallHub) subscribersForRoom(roomKey string) []*wsCallClient {
+	h.mu.RLock()
+	subsMap := h.roomSubs[roomKey]
+	if len(subsMap) == 0 {
+		h.mu.RUnlock()
+		return nil
+	}
+	subscribers := make([]*wsCallClient, 0, len(subsMap))
+	for client := range subsMap {
+		subscribers = append(subscribers, client)
+	}
+	h.mu.RUnlock()
+	return subscribers
+}
+
 func (h *wsCallHub) publishVoiceFrame(gp *group, callsign string, ssid byte, g711 []byte, ts time.Time, speakers ...wsSpeaker) {
 	if gp == nil || len(g711) == 0 {
 		return
 	}
-	h.publishPCMFrame(gp, callsign, ssid, g711ToPCM(g711), ts, speakers...)
+	h.publishVoicePacket(gp, callsign, ssid, ts, func() ([]int16, error) {
+		return g711ToPCM(g711), nil
+	}, speakers...)
 }
 
 func (h *wsCallHub) publishPCMFrame(gp *group, callsign string, ssid byte, pcm []int16, ts time.Time, speakers ...wsSpeaker) {
@@ -677,19 +745,12 @@ func (h *wsCallHub) publishPCMFrame(gp *group, callsign string, ssid byte, pcm [
 
 	h.touchRoomActivity(gp, callsign, ssid, ts, speakers)
 
-	h.mu.RLock()
-	if len(h.clients) == 0 {
-		h.mu.RUnlock()
+	roomKey := roomKeyFromGroup(gp)
+	subscribers := h.subscribersForRoom(roomKey)
+	if len(subscribers) == 0 {
 		return
 	}
-	clients := make([]*wsCallClient, 0, len(h.clients))
-	for client := range h.clients {
-		clients = append(clients, client)
-	}
-	h.mu.RUnlock()
-
-	roomKey := roomKeyFromGroup(gp)
-	for _, client := range clients {
+	for _, client := range subscribers {
 		client.enqueueAudio(roomKey, pcm)
 	}
 }
@@ -704,24 +765,8 @@ func (h *wsCallHub) publishVoicePacket(gp *group, callsign string, ssid byte, ts
 
 	h.touchRoomActivity(gp, callsign, ssid, ts, speakers)
 
-	h.mu.RLock()
-	if len(h.clients) == 0 {
-		h.mu.RUnlock()
-		return
-	}
-	clients := make([]*wsCallClient, 0, len(h.clients))
-	for client := range h.clients {
-		clients = append(clients, client)
-	}
-	h.mu.RUnlock()
-
 	roomKey := roomKeyFromGroup(gp)
-	var subscribers []*wsCallClient
-	for _, client := range clients {
-		if client.isSubscribed(roomKey) {
-			subscribers = append(subscribers, client)
-		}
-	}
+	subscribers := h.subscribersForRoom(roomKey)
 	if len(subscribers) == 0 {
 		return
 	}
@@ -735,22 +780,148 @@ func (h *wsCallHub) publishVoicePacket(gp *group, callsign string, ssid byte, ts
 	}
 }
 
+func (h *wsCallHub) tryAddClient(client *wsCallClient) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.clients) >= wsCallMaxClients {
+		return false
+	}
+	if client.ip != "" && h.ipCounts[client.ip] >= wsCallMaxClientsPerIP {
+		return false
+	}
+	h.clients[client] = struct{}{}
+	if client.ip != "" {
+		h.ipCounts[client.ip]++
+	}
+	h.requestStatsBroadcast()
+	return true
+}
+
 func (h *wsCallHub) addClient(client *wsCallClient) {
 	h.mu.Lock()
 	h.clients[client] = struct{}{}
+	if client.ip != "" {
+		h.ipCounts[client.ip]++
+	}
 	h.mu.Unlock()
 	h.requestStatsBroadcast()
 }
 
 func (h *wsCallHub) removeClient(client *wsCallClient) {
 	h.mu.Lock()
-	delete(h.clients, client)
+	if _, exists := h.clients[client]; exists {
+		delete(h.clients, client)
+		if client.ip != "" {
+			if n := h.ipCounts[client.ip] - 1; n <= 0 {
+				delete(h.ipCounts, client.ip)
+			} else {
+				h.ipCounts[client.ip] = n
+			}
+		}
+	}
+	for roomKey, subs := range h.roomSubs {
+		delete(subs, client)
+		if len(subs) == 0 {
+			delete(h.roomSubs, roomKey)
+		}
+	}
 	h.mu.Unlock()
+	h.requestStatsBroadcast()
+}
+
+func (h *wsCallHub) syncClientSubscriptions(client *wsCallClient, activeKeys map[string]bool) {
+	h.mu.Lock()
+	if _, exists := h.clients[client]; !exists {
+		h.mu.Unlock()
+		return
+	}
+	for roomKey, subs := range h.roomSubs {
+		if !activeKeys[roomKey] {
+			delete(subs, client)
+			if len(subs) == 0 {
+				delete(h.roomSubs, roomKey)
+			}
+		}
+	}
+	for roomKey := range activeKeys {
+		subs := h.roomSubs[roomKey]
+		if subs == nil {
+			subs = make(map[*wsCallClient]struct{})
+			h.roomSubs[roomKey] = subs
+		}
+		subs[client] = struct{}{}
+	}
+	h.mu.Unlock()
+}
+
+// onPublicGroupRemoved 在删除公共群组后清理残留房间状态与订阅，防止内存泄漏或失效推送。
+func (h *wsCallHub) onPublicGroupRemoved(groupID int) {
+	roomKey := fmt.Sprintf("public:%d", groupID)
+	h.mu.Lock()
+	delete(h.roomStates, roomKey)
+	delete(h.activeCalls, roomKey)
+	subs := h.roomSubs[roomKey]
+	delete(h.roomSubs, roomKey)
+	clients := make([]*wsCallClient, 0, len(subs))
+	for c := range subs {
+		clients = append(clients, c)
+	}
+	h.mu.Unlock()
+
+	for _, c := range clients {
+		c.mu.Lock()
+		delete(c.subscriptions, roomKey)
+		delete(c.audioBuffers, roomKey)
+		c.mu.Unlock()
+	}
+	h.requestStatsBroadcast()
+}
+
+// revokeUnauthorizedSubscriptions 在群组访问白名单更新后即时撤销失去权限的客户端订阅。
+func (h *wsCallHub) revokeUnauthorizedSubscriptions(gp *group) {
+	if gp == nil {
+		return
+	}
+	roomKey := roomKeyFromGroup(gp)
+	subscribers := h.subscribersForRoom(roomKey)
+	if len(subscribers) == 0 {
+		return
+	}
+	var revoked []*wsCallClient
+	for _, c := range subscribers {
+		if !canUserAccessGroup(c.user, gp) {
+			revoked = append(revoked, c)
+		}
+	}
+	if len(revoked) == 0 {
+		return
+	}
+	h.mu.Lock()
+	if subs := h.roomSubs[roomKey]; subs != nil {
+		for _, c := range revoked {
+			delete(subs, c)
+		}
+		if len(subs) == 0 {
+			delete(h.roomSubs, roomKey)
+		}
+	}
+	h.mu.Unlock()
+	for _, c := range revoked {
+		c.mu.Lock()
+		delete(c.subscriptions, roomKey)
+		delete(c.audioBuffers, roomKey)
+		c.mu.Unlock()
+		_ = c.sendSubscriptions()
+	}
 	h.requestStatsBroadcast()
 }
 
 func (h *wsCallHub) broadcastRoomState(state wsRoomState) {
 	h.mu.RLock()
+	if len(h.clients) == 0 {
+		h.mu.RUnlock()
+		return
+	}
 	clients := make([]*wsCallClient, 0, len(h.clients))
 	for client := range h.clients {
 		clients = append(clients, client)
@@ -772,6 +943,10 @@ func (h *wsCallHub) broadcastRoomState(state wsRoomState) {
 
 func (h *wsCallHub) broadcastRecentCalls() {
 	h.mu.RLock()
+	if len(h.clients) == 0 {
+		h.mu.RUnlock()
+		return
+	}
 	clients := make([]*wsCallClient, 0, len(h.clients))
 	for client := range h.clients {
 		clients = append(clients, client)
@@ -788,12 +963,14 @@ func (h *wsCallHub) broadcastRecentCalls() {
 	}
 }
 
-func newWSCallClient(h *wsCallHub, ws *websocket.Conn, user *userinfo) *wsCallClient {
+func newWSCallClient(h *wsCallHub, ws *websocket.Conn, user *userinfo, ip string) *wsCallClient {
 	return &wsCallClient{
 		hub:           h,
 		ws:            ws,
 		user:          user,
+		ip:            ip,
 		done:          make(chan struct{}),
+		sendCh:        make(chan wsOutboundMsg, wsCallSendQueueSize),
 		lastSeen:      time.Now(),
 		subscriptions: make(map[string]bool),
 		audioBuffers:  make(map[string][]int16),
@@ -809,9 +986,36 @@ func (c *wsCallClient) accessibleRoomKeys() map[string]bool {
 	return res
 }
 
+// canAccessRoom 直接按 roomKey 定位目标房间并 O(1) 校验权限，避免 O(Clients * PublicGroups) 全表扫描。
 func (c *wsCallClient) canAccessRoom(roomKey string) bool {
-	_, ok := accessibleRooms(c.user)[roomKey]
-	return ok
+	if strings.HasPrefix(roomKey, "public:") {
+		id, err := strconv.Atoi(strings.TrimPrefix(roomKey, "public:"))
+		if err != nil {
+			return false
+		}
+		gp, ok := getPublicGroup(id)
+		if !ok {
+			return false
+		}
+		return canUserAccessGroup(c.user, gp)
+	}
+	if strings.HasPrefix(roomKey, "private:") {
+		if c.user == nil {
+			return false
+		}
+		rest := strings.TrimPrefix(roomKey, "private:")
+		owner, idStr, ok := strings.Cut(rest, ":")
+		if !ok || !strings.EqualFold(owner, userCallsign(c.user)) {
+			return false
+		}
+		id, err := strconv.Atoi(idStr)
+		if err != nil {
+			return false
+		}
+		gp := c.user.Groups[id]
+		return canUserAccessGroup(c.user, gp)
+	}
+	return false
 }
 
 func (c *wsCallClient) snapshotSubscriptions() []string {
@@ -826,21 +1030,60 @@ func (c *wsCallClient) snapshotSubscriptions() []string {
 	return keys
 }
 
+func (c *wsCallClient) enqueueOutbound(msg wsOutboundMsg) error {
+	select {
+	case <-c.done:
+		return errWSClientClosed
+	default:
+	}
+	select {
+	case c.sendCh <- msg:
+		return nil
+	case <-c.done:
+		return errWSClientClosed
+	default:
+		// 慢客户端发送队列已满，立即返回错误由调用方断开，绝不阻塞 UDP Worker 或 Hub
+		return errWSClientSlow
+	}
+}
+
 func (c *wsCallClient) sendJSON(message wsCallMessage) error {
 	payload, err := jsonextra.Marshal(message)
 	if err != nil {
 		return err
 	}
-
-	c.sendMu.Lock()
-	defer c.sendMu.Unlock()
-	return websocket.Message.Send(c.ws, string(payload))
+	return c.enqueueOutbound(wsOutboundMsg{text: string(payload)})
 }
 
 func (c *wsCallClient) sendBinary(data []byte) error {
-	c.sendMu.Lock()
-	defer c.sendMu.Unlock()
-	return websocket.Message.Send(c.ws, data)
+	return c.enqueueOutbound(wsOutboundMsg{binary: data, isBinary: true})
+}
+
+func (c *wsCallClient) writeLoop() {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("calls-ws: recovered write loop panic: %v", r)
+		}
+		c.close()
+	}()
+
+	for {
+		select {
+		case msg := <-c.sendCh:
+			_ = c.ws.SetWriteDeadline(time.Now().Add(wsCallWriteTimeout))
+			var err error
+			if msg.isBinary {
+				err = websocket.Message.Send(c.ws, msg.binary)
+			} else {
+				err = websocket.Message.Send(c.ws, msg.text)
+			}
+			if err != nil {
+				return
+			}
+		case <-c.done:
+			return
+		}
+	}
 }
 
 func (c *wsCallClient) isSubscribed(roomKey string) bool {
@@ -920,8 +1163,13 @@ func (c *wsCallClient) updateSubscriptions(action string, roomKeys []string) {
 			delete(c.audioBuffers, key)
 		}
 	}
+	subSnapshot := make(map[string]bool, len(c.subscriptions))
+	for k := range c.subscriptions {
+		subSnapshot[k] = true
+	}
 	c.mu.Unlock()
 
+	c.hub.syncClientSubscriptions(c, subSnapshot)
 	c.hub.requestStatsBroadcast()
 }
 
@@ -1089,9 +1337,17 @@ func (j *jsonapi) wsCallStream(ws *websocket.Conn) {
 		}
 	}
 
-	client := newWSCallClient(callWSHub, ws, user)
-	callWSHub.addClient(client)
+	ws.MaxPayloadBytes = wsCallMaxPayloadBytes
+	ip := clientIP(req)
+	client := newWSCallClient(callWSHub, ws, user, ip)
+	if !callWSHub.tryAddClient(client) {
+		log.Printf("websocket rejected: connection limit reached (ip=%s)", ip)
+		ws.Close()
+		return
+	}
 	defer client.close()
+
+	go client.writeLoop()
 
 	if err := client.sendSnapshot(); err != nil {
 		return

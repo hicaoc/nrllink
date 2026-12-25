@@ -148,13 +148,13 @@ func ParseTextRequestBody(r *http.Request) *TextRequestBody {
 	body, err := io.ReadAll(r.Body)
 	r.Body.Close()
 	if err != nil {
-		log.Fatal(err)
+		log.Println("ParseTextRequestBody read err:", err)
 		return nil
 	}
 
 	//log.Println(string(body))
 	requestBody := &TextRequestBody{}
-	xml.Unmarshal(body, requestBody)
+	_ = xml.Unmarshal(body, requestBody)
 	return requestBody
 }
 

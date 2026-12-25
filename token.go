@@ -20,6 +20,7 @@ type Claims struct {
 	Roles       []string `json:"roles"`
 	Name        string   `json:"name,omitempty"`
 	OIDCVirtual bool     `json:"oidc_virtual,omitempty"`
+	OIDCSub     string   `json:"oidc_sub,omitempty"`
 	DMRID       string   `json:"dmrid,omitempty"`
 	MDCID       string   `json:"mdcid,omitempty"`
 	jwt.RegisteredClaims
@@ -29,6 +30,9 @@ type Claims struct {
 // OIDCVirtual 标记用于 checktoken 识别：本地查无账号时允许构造内存用户，不写 users 表。
 // dmrid/mdcid 随 token 携带，进程重启后还原临时用户时不丢失。
 func GenerateOIDCToken(username, name string, roles []string, dmrid, mdcid string) (string, error) {
+	if len(TokenKey) == 0 {
+		return "", fmt.Errorf("JWT 签名密钥未初始化")
+	}
 	expirationTime := time.Now().Add(24 * 30 * time.Hour)
 	claims := &Claims{
 		Username:    username,
@@ -49,6 +53,9 @@ func GenerateOIDCToken(username, name string, roles []string, dmrid, mdcid strin
 
 // 生成 JWT token
 func GenerateToken(username string, roles []string) (string, error) {
+	if len(TokenKey) == 0 {
+		return "", fmt.Errorf("JWT 签名密钥未初始化")
+	}
 	// 设置过期时间
 	expirationTime := time.Now().Add(24 * 30 * time.Hour)
 	claims := &Claims{
@@ -72,15 +79,25 @@ func GenerateToken(username string, roles []string) (string, error) {
 
 // 验证 JWT token
 func ValidateToken(tokenString string) (*Claims, error) {
+	if len(TokenKey) == 0 {
+		return nil, fmt.Errorf("JWT 签名密钥未初始化")
+	}
 	claims := &Claims{}
 
-	// 解析和验证 token
-	token, err := jwt.ParseWithClaims(tokenString, claims, func(token *jwt.Token) (any, error) {
-		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
-		}
-		return []byte(TokenKey), nil
-	})
+	// 解析和验证 token：显式限定 HS256、Issuer 与必需的 exp 字段
+	token, err := jwt.ParseWithClaims(
+		tokenString,
+		claims,
+		func(token *jwt.Token) (any, error) {
+			if token.Method != jwt.SigningMethodHS256 {
+				return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
+			}
+			return TokenKey, nil
+		},
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+		jwt.WithIssuer("nrllink"),
+		jwt.WithExpirationRequired(),
+	)
 
 	if err != nil {
 		return nil, err
